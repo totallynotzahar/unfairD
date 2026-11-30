@@ -1,0 +1,25 @@
+# Build outputs & binaries
+/unfaird
+/unfaird-cli
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+
+# Coverage & profiles
+coverage.out
+*.prof
+
+# Local config overrides & secrets
+*.local.hjson
+.env
+.env.*
+
+# Editor / OS junk
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
