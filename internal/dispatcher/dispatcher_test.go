@@ -21,12 +21,14 @@ import (
 // --- Stateful Mock Environment (no real syscalls) ---
 
 type syscallRecord struct {
-	Op       string // "SetScheduler", "SetPriority", "SetAffinity"
+	Op       string // "SetScheduler", "SetPriority", "SetAffinity", "SetRTTimeLimit"
 	TID      int
+	PID      int
 	Policy   uint32
 	Priority int
 	Nice     int
 	CPUs     []int
+	Limit    enforcer.Rlimit
 }
 
 func (r syscallRecord) String() string {
@@ -37,6 +39,8 @@ func (r syscallRecord) String() string {
 		return fmt.Sprintf("SetPriority(tid=%d, nice=%d)", r.TID, r.Nice)
 	case "SetAffinity":
 		return fmt.Sprintf("SetAffinity(tid=%d, cpus=%v)", r.TID, r.CPUs)
+	case "SetRTTimeLimit":
+		return fmt.Sprintf("SetRTTimeLimit(pid=%d, cur=%d, max=%d)", r.PID, r.Limit.Cur, r.Limit.Max)
 	default:
 		return r.Op
 	}
@@ -47,6 +51,7 @@ type fakeSystem struct {
 	procs      map[int]config.ProcessIdentity
 	threads    map[int][]procfs.ThreadStat
 	affinities map[int][]int
+	rlimits    map[int]enforcer.Rlimit
 	defaultCPU []int
 	log        []syscallRecord
 }
@@ -56,6 +61,7 @@ func newFakeSystem(allCPUs []int) *fakeSystem {
 		procs:      make(map[int]config.ProcessIdentity),
 		threads:    make(map[int][]procfs.ThreadStat),
 		affinities: make(map[int][]int),
+		rlimits:    make(map[int]enforcer.Rlimit),
 		defaultCPU: slices.Clone(allCPUs),
 	}
 }
@@ -231,6 +237,39 @@ func (f *fakeSystem) SetAffinity(tid int, cpus []int) error {
 	})
 	f.affinities[tid] = slices.Clone(cpus)
 	return nil
+}
+
+func (f *fakeSystem) GetRTTimeLimit(pid int) (enforcer.Rlimit, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, alive := f.procs[pid]; !alive {
+		return enforcer.Rlimit{}, os.ErrNotExist
+	}
+	if lim, ok := f.rlimits[pid]; ok {
+		return lim, nil
+	}
+	return enforcer.Rlimit{Cur: enforcer.RlimInfinity, Max: enforcer.RlimInfinity}, nil
+}
+
+func (f *fakeSystem) SetRTTimeLimit(pid int, limit enforcer.Rlimit) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, alive := f.procs[pid]; !alive {
+		return os.ErrNotExist
+	}
+	f.log = append(f.log, syscallRecord{
+		Op:    "SetRTTimeLimit",
+		PID:   pid,
+		Limit: limit,
+	})
+	f.rlimits[pid] = limit
+	return nil
+}
+
+func (f *fakeSystem) setInitialRTTimeLimit(pid int, limit enforcer.Rlimit) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rlimits[pid] = limit
 }
 
 type fakeProcSource struct {
@@ -431,6 +470,8 @@ func seedOsu(sys *fakeSystem) {
 			{PID: 500, TID: 502, Comm: "shader-batch", Scheduler: config.SchedBatch, Nice: 5, PolicyRaw: procfs.SchedBatch},
 		},
 	)
+	// Realistic PipeWire / rtkit-daemon 200ms RLIMIT_RTTIME on osu!.
+	sys.setInitialRTTimeLimit(500, enforcer.Rlimit{Cur: 200_000, Max: 200_000})
 }
 
 // --- Integration Mock Tests ---
@@ -493,7 +534,9 @@ func TestLiveHotSwap_BalancedPerformanceBalanced_StrictOrder(t *testing.T) {
 	recs := sys.records()
 	idxCompBoost := -1
 	idxXwayBoost := -1
+	idxOsuRaiseRlimit := -1
 	idxOsuFIFO := -1
+	wantRaised := enforcer.Rlimit{Cur: config.DefaultRTTimeLimitUS, Max: config.DefaultRTTimeLimitUS}
 	for i, r := range recs {
 		if r.TID == 102 {
 			t.Fatalf("kwin_wayland SCHED_OTHER thread 102 MUST NEVER be touched: %+v", r)
@@ -507,17 +550,24 @@ func TestLiveHotSwap_BalancedPerformanceBalanced_StrictOrder(t *testing.T) {
 		if r.Op == "SetScheduler" && r.TID == 201 && r.Priority == 4 {
 			idxXwayBoost = i
 		}
+		if r.Op == "SetRTTimeLimit" && r.PID == 500 && r.Limit == wantRaised {
+			idxOsuRaiseRlimit = i
+		}
 		if r.Op == "SetScheduler" && r.TID == 500 && r.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) && r.Priority == 1 {
 			idxOsuFIFO = i
 		}
 	}
-	if idxCompBoost < 0 || idxXwayBoost < 0 || idxOsuFIFO < 0 {
-		t.Fatalf("missing expected RT entry calls (comp=%d xway=%d osu=%d), records=%v",
-			idxCompBoost, idxXwayBoost, idxOsuFIFO, recs)
+	if idxCompBoost < 0 || idxXwayBoost < 0 || idxOsuRaiseRlimit < 0 || idxOsuFIFO < 0 {
+		t.Fatalf("missing expected RT entry calls (comp=%d xway=%d rlimit=%d osu=%d), records=%v",
+			idxCompBoost, idxXwayBoost, idxOsuRaiseRlimit, idxOsuFIFO, recs)
 	}
 	if idxCompBoost >= idxOsuFIFO || idxXwayBoost >= idxOsuFIFO {
 		t.Fatalf("INVARIANT VIOLATION: compositor EnsureBoost (%d, %d) MUST complete strictly BEFORE osu! FIFO (%d); records=%v",
 			idxCompBoost, idxXwayBoost, idxOsuFIFO, recs)
+	}
+	if idxOsuRaiseRlimit >= idxOsuFIFO {
+		t.Fatalf("INVARIANT VIOLATION: raise RLIMIT_RTTIME (%d) MUST complete strictly BEFORE osu! FIFO (%d); records=%v",
+			idxOsuRaiseRlimit, idxOsuFIFO, recs)
 	}
 	_, cpus500, _ = sys.threadState(500, 500)
 	if !slices.Equal(cpus500, topo.PCoresPhys) {
@@ -536,8 +586,10 @@ func TestLiveHotSwap_BalancedPerformanceBalanced_StrictOrder(t *testing.T) {
 	idxOsuSetOther := -1
 	idxOsuSetNice := -1
 	idxOsuSetAll := -1
+	idxOsuRestoreRlimit := -1
 	idxCompRestore := -1
 	idxXwayRestore := -1
+	origRlimit := enforcer.Rlimit{Cur: 200_000, Max: 200_000}
 	for i, r := range recs {
 		switch {
 		case r.Op == "SetScheduler" && r.TID == 500 && r.Policy == procfs.SchedNormal && r.Priority == 0:
@@ -546,22 +598,24 @@ func TestLiveHotSwap_BalancedPerformanceBalanced_StrictOrder(t *testing.T) {
 			idxOsuSetNice = i
 		case r.Op == "SetAffinity" && r.TID == 500 && slices.Equal(r.CPUs, topo.All):
 			idxOsuSetAll = i
+		case r.Op == "SetRTTimeLimit" && r.PID == 500 && r.Limit == origRlimit:
+			idxOsuRestoreRlimit = i
 		case r.Op == "SetScheduler" && r.TID == 101 && r.Priority == 2:
 			idxCompRestore = i
 		case r.Op == "SetScheduler" && r.TID == 201 && r.Policy == procfs.SchedNormal:
 			idxXwayRestore = i
 		}
 	}
-	if idxOsuSetOther < 0 || idxOsuSetNice < 0 || idxOsuSetAll < 0 || idxCompRestore < 0 || idxXwayRestore < 0 {
-		t.Fatalf("missing expected RT exit calls (osuOther=%d osuNice=%d osuAll=%d comp=%d xway=%d), records=%v",
-			idxOsuSetOther, idxOsuSetNice, idxOsuSetAll, idxCompRestore, idxXwayRestore, recs)
+	if idxOsuSetOther < 0 || idxOsuSetNice < 0 || idxOsuSetAll < 0 || idxOsuRestoreRlimit < 0 || idxCompRestore < 0 || idxXwayRestore < 0 {
+		t.Fatalf("missing expected RT exit calls (osuOther=%d osuNice=%d osuAll=%d rlimitRestore=%d comp=%d xway=%d), records=%v",
+			idxOsuSetOther, idxOsuSetNice, idxOsuSetAll, idxOsuRestoreRlimit, idxCompRestore, idxXwayRestore, recs)
 	}
-	if !(idxOsuSetOther < idxOsuSetNice && idxOsuSetNice < idxOsuSetAll) {
-		t.Fatalf("INVARIANT VIOLATION: osu! revert must follow sched_setscheduler(OTHER,0) -> setpriority -> setaffinity: %v", recs)
+	if !(idxOsuSetOther < idxOsuSetNice && idxOsuSetNice < idxOsuSetAll && idxOsuSetAll < idxOsuRestoreRlimit) {
+		t.Fatalf("INVARIANT VIOLATION: osu! revert must follow sched_setscheduler(OTHER,0) -> setpriority -> setaffinity -> restore RLIMIT_RTTIME: %v", recs)
 	}
-	if idxOsuSetAll >= idxCompRestore || idxOsuSetAll >= idxXwayRestore {
-		t.Fatalf("INVARIANT VIOLATION: osu! full revert (%d) MUST complete strictly BEFORE compositor Restore (%d, %d); records=%v",
-			idxOsuSetAll, idxCompRestore, idxXwayRestore, recs)
+	if idxOsuRestoreRlimit >= idxCompRestore || idxOsuRestoreRlimit >= idxXwayRestore {
+		t.Fatalf("INVARIANT VIOLATION: osu! full revert + RLIMIT_RTTIME restore (%d) MUST complete strictly BEFORE compositor Restore (%d, %d); records=%v",
+			idxOsuRestoreRlimit, idxCompRestore, idxXwayRestore, recs)
 	}
 }
 
@@ -613,8 +667,10 @@ func TestGracefulShutdown_RevertsRTBeforeCompositorRestore(t *testing.T) {
 	idxOsuSetOther := -1
 	idxOsuSetNice := -1
 	idxOsuSetAll := -1
+	idxOsuRestoreRlimit := -1
 	idxCompRestore := -1
 	idxXwayRestore := -1
+	origRlimit := enforcer.Rlimit{Cur: 200_000, Max: 200_000}
 	for i, r := range recs {
 		switch {
 		case r.Op == "SetScheduler" && r.TID == 500 && r.Policy == procfs.SchedNormal && r.Priority == 0:
@@ -623,6 +679,8 @@ func TestGracefulShutdown_RevertsRTBeforeCompositorRestore(t *testing.T) {
 			idxOsuSetNice = i
 		case r.Op == "SetAffinity" && r.TID == 500 && slices.Equal(r.CPUs, topo.All):
 			idxOsuSetAll = i
+		case r.Op == "SetRTTimeLimit" && r.PID == 500 && r.Limit == origRlimit:
+			idxOsuRestoreRlimit = i
 		case r.Op == "SetScheduler" && r.TID == 101 && r.Priority == 2:
 			idxCompRestore = i
 		case r.Op == "SetScheduler" && r.TID == 201 && r.Policy == procfs.SchedNormal:
@@ -630,15 +688,15 @@ func TestGracefulShutdown_RevertsRTBeforeCompositorRestore(t *testing.T) {
 		}
 	}
 
-	if idxOsuSetOther < 0 || idxOsuSetNice < 0 || idxOsuSetAll < 0 || idxCompRestore < 0 || idxXwayRestore < 0 {
+	if idxOsuSetOther < 0 || idxOsuSetNice < 0 || idxOsuSetAll < 0 || idxOsuRestoreRlimit < 0 || idxCompRestore < 0 || idxXwayRestore < 0 {
 		t.Fatalf("missing expected shutdown revert records: %v", recs)
 	}
-	if !(idxOsuSetOther < idxOsuSetNice && idxOsuSetNice < idxOsuSetAll) {
-		t.Fatalf("INVARIANT VIOLATION on shutdown: osu! revert order broken: %v", recs)
+	if !(idxOsuSetOther < idxOsuSetNice && idxOsuSetNice < idxOsuSetAll && idxOsuSetAll < idxOsuRestoreRlimit) {
+		t.Fatalf("INVARIANT VIOLATION on shutdown: osu! revert + RLIMIT_RTTIME restore order broken: %v", recs)
 	}
-	if idxOsuSetAll >= idxCompRestore || idxOsuSetAll >= idxXwayRestore {
-		t.Fatalf("INVARIANT VIOLATION on shutdown: osu! revert (%d) MUST finish strictly BEFORE compositor Restore (%d, %d): %v",
-			idxOsuSetAll, idxCompRestore, idxXwayRestore, recs)
+	if idxOsuRestoreRlimit >= idxCompRestore || idxOsuRestoreRlimit >= idxXwayRestore {
+		t.Fatalf("INVARIANT VIOLATION on shutdown: osu! revert + RLIMIT_RTTIME restore (%d) MUST finish strictly BEFORE compositor Restore (%d, %d): %v",
+			idxOsuRestoreRlimit, idxCompRestore, idxXwayRestore, recs)
 	}
 	if comp.Status().Boosted {
 		t.Fatalf("compositor must not remain boosted after graceful shutdown")

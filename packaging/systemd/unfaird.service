@@ -18,11 +18,12 @@ KillSignal=SIGTERM
 TimeoutStopSec=10s
 
 # Capabilities required for:
-#   CAP_SYS_NICE   - per-TID sched_setscheduler / setpriority / sched_setaffinity
-#   CAP_NET_ADMIN  - Netlink CN_IDX_PROC subscription & SO_RCVBUFFORCE
-#   CAP_SYS_PTRACE - reading /proc/<pid>/exe across users
-AmbientCapabilities=CAP_SYS_NICE CAP_NET_ADMIN CAP_SYS_PTRACE
-CapabilityBoundingSet=CAP_SYS_NICE CAP_NET_ADMIN CAP_SYS_PTRACE
+#   CAP_SYS_NICE     - per-TID sched_setscheduler / setpriority / sched_setaffinity
+#   CAP_SYS_RESOURCE - raising/restoring per-PID RLIMIT_RTTIME via prlimit64 (rtkit/PipeWire guard)
+#   CAP_NET_ADMIN    - Netlink CN_IDX_PROC subscription & SO_RCVBUFFORCE
+#   CAP_SYS_PTRACE   - reading /proc/<pid>/exe across users
+AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
 
 # Hardening.
 # IMPORTANT: PrivateUsers and PrivateNetwork MUST NOT be enabled — both break

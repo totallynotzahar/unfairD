@@ -76,3 +76,22 @@ func (LinuxSyscalls) SetAffinity(tid int, cpus []int) error {
 	}
 	return nil
 }
+
+// GetRTTimeLimit reads RLIMIT_RTTIME (in microseconds) for pid via prlimit64.
+func (LinuxSyscalls) GetRTTimeLimit(pid int) (Rlimit, error) {
+	var old unix.Rlimit
+	if err := unix.Prlimit(pid, unix.RLIMIT_RTTIME, nil, &old); err != nil {
+		return Rlimit{}, fmt.Errorf("prlimit64(pid=%d, RLIMIT_RTTIME, get): %w", pid, err)
+	}
+	return Rlimit{Cur: old.Cur, Max: old.Max}, nil
+}
+
+// SetRTTimeLimit updates RLIMIT_RTTIME (in microseconds) for pid via prlimit64.
+// Requires CAP_SYS_RESOURCE when raising the hard limit or modifying another process.
+func (LinuxSyscalls) SetRTTimeLimit(pid int, limit Rlimit) error {
+	next := unix.Rlimit{Cur: limit.Cur, Max: limit.Max}
+	if err := unix.Prlimit(pid, unix.RLIMIT_RTTIME, &next, nil); err != nil {
+		return fmt.Errorf("prlimit64(pid=%d, RLIMIT_RTTIME, cur=%d, max=%d): %w", pid, limit.Cur, limit.Max, err)
+	}
+	return nil
+}

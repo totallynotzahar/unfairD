@@ -11,6 +11,12 @@
   # Log level: debug, info, warn, error.
   log_level: "info"
 
+  # Per-process RLIMIT_RTTIME raised via prlimit64 before promoting a process to RT
+  # (prevents rtkit-daemon / PipeWire's 200ms limit from causing kernel SIGKILL exit 137).
+  # Accepts duration ("10s", "5000ms"), milliseconds (10000), or 0 / "infinity" (RLIM_INFINITY).
+  # Restored to original snapshot strictly AFTER all threads return to SCHED_OTHER.
+  rt_time_limit: "10s"
+
   # Compositor State Machine ("Consumer > Producer"):
   # Automatically raises compositor threads strictly above max(RT) workloads,
   # and restores exact pre-boost per-TID snapshots once RT workloads exit.

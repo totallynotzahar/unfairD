@@ -286,6 +286,7 @@ func runDaemon(args []string) error {
 
 	proc := procfs.NewLinuxReader()
 	enf := enforcer.New(proc, enforcer.NewLinuxSyscalls(), cfg.ProtectedThreads)
+	enf.SetRTTimeLimitUS(cfg.RTTimeLimitUS())
 	comp := compositor.NewManager(cfg.Compositor, proc, enf)
 	netlinkSensor := sensors.NewNetlinkProcSensor()
 	powerSensor := sensors.NewDBusPowerSensor(logger)

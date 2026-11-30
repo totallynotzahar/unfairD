@@ -100,8 +100,12 @@ func (e *statefulMockEnv) SetPriority(tid int, nice int) error {
 	return syscall.ESRCH
 }
 
-func (e *statefulMockEnv) GetAffinity(tid int) ([]int, error)       { return []int{0, 1}, nil }
-func (e *statefulMockEnv) SetAffinity(tid int, cpus []int) error     { return nil }
+func (e *statefulMockEnv) GetAffinity(tid int) ([]int, error)   { return []int{0, 1}, nil }
+func (e *statefulMockEnv) SetAffinity(tid int, cpus []int) error { return nil }
+func (e *statefulMockEnv) GetRTTimeLimit(pid int) (enforcer.Rlimit, error) {
+	return enforcer.Rlimit{Cur: enforcer.RlimInfinity, Max: enforcer.RlimInfinity}, nil
+}
+func (e *statefulMockEnv) SetRTTimeLimit(pid int, limit enforcer.Rlimit) error { return nil }
 
 func defaultCompConfig() config.CompositorConfig {
 	enabled := true

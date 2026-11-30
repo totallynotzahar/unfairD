@@ -292,3 +292,43 @@ func TestValidationRejectsUnsafeCompositorCap(t *testing.T) {
 		t.Fatal("expected error for compositor.max_priority >= 50 (IRQ threshold)")
 	}
 }
+
+func TestRTTimeLimitParsing(t *testing.T) {
+	cases := []struct {
+		name    string
+		hjson   string
+		wantUS  uint64
+		wantErr bool
+	}{
+		{name: "default_omitted", hjson: `{}`, wantUS: DefaultRTTimeLimitUS},
+		{name: "duration_10s", hjson: `{ rt_time_limit: "10s" }`, wantUS: 10_000_000},
+		{name: "duration_5000ms", hjson: `{ rt_time_limit: "5000ms" }`, wantUS: 5_000_000},
+		{name: "integer_ms", hjson: `{ rt_time_limit: 10000 }`, wantUS: 10_000_000},
+		{name: "zero_infinity", hjson: `{ rt_time_limit: 0 }`, wantUS: RTTimeLimitInfinity},
+		{name: "string_infinity", hjson: `{ rt_time_limit: "infinity" }`, wantUS: RTTimeLimitInfinity},
+		{name: "string_zero_infinity", hjson: `{ rt_time_limit: "0" }`, wantUS: RTTimeLimitInfinity},
+		{name: "negative_ms_rejected", hjson: `{ rt_time_limit: -1 }`, wantErr: true},
+		{name: "invalid_string_rejected", hjson: `{ rt_time_limit: "not-a-duration" }`, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.hjson")
+			writeTestFile(t, path, tc.hjson)
+			cfg, err := Load(path)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got cfg=%+v", tc.hjson, cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load(%s): %v", tc.hjson, err)
+			}
+			if got := cfg.RTTimeLimitUS(); got != tc.wantUS {
+				t.Fatalf("RTTimeLimitUS() = %d, want %d", got, tc.wantUS)
+			}
+		})
+	}
+}

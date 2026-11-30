@@ -10,21 +10,27 @@ import (
 )
 
 type syscallCall struct {
-	Op       string // "setscheduler", "setpriority", "getaffinity", "setaffinity"
+	Op       string // "setscheduler", "setpriority", "getaffinity", "setaffinity", "getrlimit", "setrlimit"
 	TID      int
+	PID      int
 	Policy   uint32
 	Priority int
 	Nice     int
 	CPUs     []int
+	Limit    Rlimit
 }
 
 type mockSyscalls struct {
 	calls    []syscallCall
 	affinity map[int][]int
+	rlimits  map[int]Rlimit
 }
 
 func newMockSyscalls() *mockSyscalls {
-	return &mockSyscalls{affinity: make(map[int][]int)}
+	return &mockSyscalls{
+		affinity: make(map[int][]int),
+		rlimits:  make(map[int]Rlimit),
+	}
 }
 
 func (m *mockSyscalls) SetScheduler(tid int, policy uint32, priority int) error {
@@ -48,6 +54,20 @@ func (m *mockSyscalls) GetAffinity(tid int) ([]int, error) {
 func (m *mockSyscalls) SetAffinity(tid int, cpus []int) error {
 	m.calls = append(m.calls, syscallCall{Op: "setaffinity", TID: tid, CPUs: slices.Clone(cpus)})
 	m.affinity[tid] = slices.Clone(cpus)
+	return nil
+}
+
+func (m *mockSyscalls) GetRTTimeLimit(pid int) (Rlimit, error) {
+	m.calls = append(m.calls, syscallCall{Op: "getrlimit", PID: pid})
+	if lim, ok := m.rlimits[pid]; ok {
+		return lim, nil
+	}
+	return Rlimit{Cur: RlimInfinity, Max: RlimInfinity}, nil
+}
+
+func (m *mockSyscalls) SetRTTimeLimit(pid int, limit Rlimit) error {
+	m.calls = append(m.calls, syscallCall{Op: "setrlimit", PID: pid, Limit: limit})
+	m.rlimits[pid] = limit
 	return nil
 }
 
@@ -119,10 +139,12 @@ func TestStrictDeltaCheckAndProtectedThreads(t *testing.T) {
 	}
 
 	// Verify exact syscalls:
+	// - pid 5000: getrlimit (already RLIM_INFINITY -> 0 setrlimit writes!)
 	// - tid 5001, 5002, 5003: ZERO calls at all (protected)
 	// - tid 5004: only getaffinity (no setscheduler, no setaffinity)
 	// - tid 5005: setscheduler(FIFO | SCHED_RESET_ON_FORK, 1), getaffinity, setaffinity([0,2,4,6])
 	want := []syscallCall{
+		{Op: "getrlimit", PID: 5000},
 		{Op: "getaffinity", TID: 5004},
 		{Op: "setscheduler", TID: 5005, Policy: procfs.SchedFIFO | procfs.SchedResetOnFork, Priority: 1},
 		{Op: "getaffinity", TID: 5005},
@@ -134,7 +156,7 @@ func TestStrictDeltaCheckAndProtectedThreads(t *testing.T) {
 	for i := range want {
 		got := ops.calls[i]
 		w := want[i]
-		if got.Op != w.Op || got.TID != w.TID || got.Policy != w.Policy || got.Priority != w.Priority || !slices.Equal(got.CPUs, w.CPUs) {
+		if got.Op != w.Op || got.PID != w.PID || got.TID != w.TID || got.Policy != w.Policy || got.Priority != w.Priority || !slices.Equal(got.CPUs, w.CPUs) {
 			t.Fatalf("call[%d] = %+v, want %+v", i, got, w)
 		}
 	}
@@ -240,5 +262,155 @@ func TestEnforcerSkipsSelfPID(t *testing.T) {
 	}
 	if res.TotalThreads != 0 || len(ops.calls) != 0 {
 		t.Fatalf("enforcer touched self PID! res=%+v calls=%+v", res, ops.calls)
+	}
+}
+
+func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *testing.T) {
+	proc := &mockProcReader{
+		threads: map[int][]procfs.ThreadStat{
+			7000: {
+				{PID: 7000, TID: 7000, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0},
+				{PID: 7000, TID: 7001, Comm: ".NET Worker", Scheduler: config.SchedOther, Nice: 0},
+			},
+		},
+	}
+
+	ops := newMockSyscalls()
+	// Simulate PipeWire / rtkit-daemon having set RLIMIT_RTTIME to 200ms (200000 us).
+	rtkitLimit := Rlimit{Cur: 200_000, Max: 200_000}
+	ops.rlimits[7000] = rtkitLimit
+
+	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf.SetSelfPID(9999)
+	enf.SetRTTimeLimitUS(config.DefaultRTTimeLimitUS) // 10s = 10_000_000 us
+
+	// 1. RT entry: MUST raise RLIMIT_RTTIME strictly BEFORE any SetScheduler(FIFO).
+	if _, err := enf.ApplyProcess(7000, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		CPUs:             []int{0, 2, 4, 6},
+		RespectProtected: true,
+	}); err != nil {
+		t.Fatalf("RT entry ApplyProcess: %v", err)
+	}
+
+	idxRaise := -1
+	idxFirstFIFO := -1
+	wantRaised := Rlimit{Cur: 10_000_000, Max: 10_000_000}
+	for i, c := range ops.calls {
+		if c.Op == "setrlimit" && c.PID == 7000 && c.Limit == wantRaised {
+			idxRaise = i
+		}
+		if c.Op == "setscheduler" && idxFirstFIFO < 0 {
+			idxFirstFIFO = i
+		}
+	}
+	if idxRaise < 0 || idxFirstFIFO < 0 || idxRaise >= idxFirstFIFO {
+		t.Fatalf("INVARIANT VIOLATION: setrlimit (%d) MUST happen strictly BEFORE first RT setscheduler (%d): %+v",
+			idxRaise, idxFirstFIFO, ops.calls)
+	}
+	if ops.rlimits[7000] != wantRaised {
+		t.Fatalf("rlimits[7000] = %+v, want %+v", ops.rlimits[7000], wantRaised)
+	}
+
+	// Reflect threads now being in FIFO 1.
+	proc.threads[7000][0].Scheduler = config.SchedFIFO
+	proc.threads[7000][0].RTPriority = 1
+	proc.threads[7000][1].Scheduler = config.SchedFIFO
+	proc.threads[7000][1].RTPriority = 1
+
+	// 2. Rolling resync while RLIMIT_RTTIME is still 10s -> ZERO setrlimit writes (delta-check).
+	ops.calls = nil
+	if _, err := enf.ApplyProcess(7000, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		CPUs:             []int{0, 2, 4, 6},
+		RespectProtected: true,
+	}); err != nil {
+		t.Fatalf("resync ApplyProcess: %v", err)
+	}
+	for _, c := range ops.calls {
+		if c.Op == "setrlimit" {
+			t.Fatalf("unexpected redundant setrlimit write on compliant delta-check: %+v", ops.calls)
+		}
+	}
+
+	// 3. Simulate rtkit lowering RLIMIT_RTTIME back to 200ms mid-session -> delta-check MUST raise it back to 10s!
+	ops.rlimits[7000] = rtkitLimit
+	ops.calls = nil
+	if _, err := enf.ApplyProcess(7000, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		CPUs:             []int{0, 2, 4, 6},
+		RespectProtected: true,
+	}); err != nil {
+		t.Fatalf("rtkit-recovery ApplyProcess: %v", err)
+	}
+	raisedAgain := false
+	for _, c := range ops.calls {
+		if c.Op == "setrlimit" && c.PID == 7000 && c.Limit == wantRaised {
+			raisedAgain = true
+		}
+	}
+	if !raisedAgain || ops.rlimits[7000] != wantRaised {
+		t.Fatalf("expected delta-check to re-raise RLIMIT_RTTIME after rtkit reset; calls=%+v rlimit=%+v",
+			ops.calls, ops.rlimits[7000])
+	}
+
+	// 4. RT exit (revert to SCHED_OTHER): MUST restore original 200ms RLIMIT_RTTIME
+	// strictly AFTER all threads have reverted to SCHED_OTHER + nice + affinity.
+	ops.calls = nil
+	allCPUs := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	if _, err := enf.ApplyProcess(7000, ApplyTarget{
+		Scheduler:        config.SchedOther,
+		Nice:             -20,
+		CPUs:             allCPUs,
+		RespectProtected: true,
+	}); err != nil {
+		t.Fatalf("RT exit ApplyProcess: %v", err)
+	}
+
+	idxLastThreadOp := -1
+	idxRestore := -1
+	for i, c := range ops.calls {
+		if c.Op == "setscheduler" || c.Op == "setpriority" || c.Op == "setaffinity" {
+			idxLastThreadOp = i
+		}
+		if c.Op == "setrlimit" && c.PID == 7000 && c.Limit == rtkitLimit {
+			idxRestore = i
+		}
+	}
+	if idxLastThreadOp < 0 || idxRestore < 0 || idxRestore <= idxLastThreadOp {
+		t.Fatalf("INVARIANT VIOLATION: RLIMIT_RTTIME restore (%d) MUST happen strictly AFTER last thread revert (%d): %+v",
+			idxRestore, idxLastThreadOp, ops.calls)
+	}
+	if ops.rlimits[7000] != rtkitLimit {
+		t.Fatalf("rlimits[7000] after RT exit = %+v, want original %+v", ops.rlimits[7000], rtkitLimit)
+	}
+}
+
+func TestRTTimeLimit_InfinityMode(t *testing.T) {
+	proc := &mockProcReader{
+		threads: map[int][]procfs.ThreadStat{
+			7100: {{PID: 7100, TID: 7100, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0}},
+		},
+	}
+	ops := newMockSyscalls()
+	ops.rlimits[7100] = Rlimit{Cur: 200_000, Max: 200_000}
+
+	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf.SetSelfPID(9999)
+	enf.SetRTTimeLimitUS(config.RTTimeLimitInfinity)
+
+	if _, err := enf.ApplyProcess(7100, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		RespectProtected: true,
+	}); err != nil {
+		t.Fatalf("ApplyProcess infinity: %v", err)
+	}
+	want := Rlimit{Cur: RlimInfinity, Max: RlimInfinity}
+	if ops.rlimits[7100] != want {
+		t.Fatalf("rlimits[7100] = %+v, want RLIM_INFINITY (%+v)", ops.rlimits[7100], want)
 	}
 }

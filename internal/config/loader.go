@@ -63,6 +63,9 @@ func applyGlobalDefaultsAndValidate(cfg *GlobalConfig) error {
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = DefaultLogLevel
 	}
+	if cfg.RTTimeLimit == nil {
+		cfg.RTTimeLimit = &RTTimeLimit{Microseconds: DefaultRTTimeLimitUS}
+	}
 
 	// Compositor defaults & validation.
 	if cfg.Compositor.Scheduler == "" {

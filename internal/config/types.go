@@ -1,12 +1,119 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/totallynotzahar/unfairD/internal/topology"
 )
+
+const (
+	// DefaultRTTimeLimitUS is the default per-process RLIMIT_RTTIME raised before entering RT
+	// (10 seconds = 10000 ms = 10_000_000 us) to prevent rtkit/PipeWire's 200ms limit from
+	// killing RT workloads with SIGKILL while retaining a finite kernel runaway safeguard.
+	DefaultRTTimeLimitUS uint64 = 10_000_000
+
+	// RTTimeLimitInfinity maps to Linux RLIM_INFINITY (^uint64(0)).
+	RTTimeLimitInfinity uint64 = ^uint64(0)
+)
+
+// RTTimeLimit configures the RLIMIT_RTTIME value (in microseconds) enforced before
+// promoting a managed process to SCHED_FIFO or SCHED_RR.
+// Accepts in HJSON/JSON:
+//   - duration string ("10s", "5000ms")
+//   - integer milliseconds (10000)
+//   - 0 or "infinity" / "unlimited" / "inf" -> RLIM_INFINITY
+type RTTimeLimit struct {
+	Microseconds uint64
+}
+
+// IsInfinity reports whether the limit is RLIM_INFINITY.
+func (l RTTimeLimit) IsInfinity() bool {
+	return l.Microseconds == RTTimeLimitInfinity
+}
+
+// UnmarshalJSON parses a duration string, millisecond number, or 0/"infinity".
+func (l *RTTimeLimit) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" {
+		l.Microseconds = DefaultRTTimeLimitUS
+		return nil
+	}
+
+	// String form: "10s", "10000ms", "infinity", "0", "10000".
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return fmt.Errorf("invalid rt_time_limit string: %w", err)
+		}
+		s = strings.TrimSpace(s)
+		switch strings.ToLower(s) {
+		case "", "default":
+			l.Microseconds = DefaultRTTimeLimitUS
+			return nil
+		case "0", "inf", "infinity", "unlimited":
+			l.Microseconds = RTTimeLimitInfinity
+			return nil
+		}
+		// Plain numeric string interpreted as milliseconds.
+		if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if ms < 0 {
+				return fmt.Errorf("rt_time_limit must be >= 0, got %q", s)
+			}
+			if ms == 0 {
+				l.Microseconds = RTTimeLimitInfinity
+				return nil
+			}
+			l.Microseconds = uint64(ms) * 1000
+			return nil
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid rt_time_limit %q (use duration like \"10s\", ms integer, or \"infinity\"): %w", s, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("rt_time_limit must be >= 0, got %q", s)
+		}
+		if d == 0 {
+			l.Microseconds = RTTimeLimitInfinity
+			return nil
+		}
+		us := d / time.Microsecond
+		if us < 1 {
+			return fmt.Errorf("rt_time_limit %q is smaller than 1us", s)
+		}
+		l.Microseconds = uint64(us)
+		return nil
+	}
+
+	// Numeric form: integer milliseconds (0 -> RLIM_INFINITY).
+	var num float64
+	if err := json.Unmarshal(data, &num); err != nil {
+		return fmt.Errorf("invalid rt_time_limit %s: %w", raw, err)
+	}
+	if num < 0 || num != float64(int64(num)) {
+		return fmt.Errorf("rt_time_limit must be a non-negative integer (milliseconds), got %s", raw)
+	}
+	ms := int64(num)
+	if ms == 0 {
+		l.Microseconds = RTTimeLimitInfinity
+		return nil
+	}
+	l.Microseconds = uint64(ms) * 1000
+	return nil
+}
+
+// MarshalJSON encodes RTTimeLimit back into a human-readable value.
+func (l RTTimeLimit) MarshalJSON() ([]byte, error) {
+	if l.IsInfinity() {
+		return json.Marshal("infinity")
+	}
+	return json.Marshal((time.Duration(l.Microseconds) * time.Microsecond).String())
+}
 
 // Scheduler identifies a Linux scheduling policy.
 type Scheduler string
@@ -199,12 +306,21 @@ type GlobalConfig struct {
 	SocketPath       string                `json:"socket_path,omitempty"`
 	ProfilesDir      string                `json:"profiles_dir,omitempty"`
 	LogLevel         string                `json:"log_level,omitempty"`
+	RTTimeLimit      *RTTimeLimit          `json:"rt_time_limit,omitempty"`
 	Compositor       CompositorConfig      `json:"compositor,omitempty"`
 	ProtectedThreads []ProtectedThreadRule `json:"protected_threads,omitempty"`
 	GlobalCaps       []GlobalCap           `json:"global_caps,omitempty"`
 
 	ConfigPath string     `json:"-"`
 	Profiles   []*Profile `json:"-"`
+}
+
+// RTTimeLimitUS returns the effective RLIMIT_RTTIME in microseconds (defaults to 10s).
+func (c *GlobalConfig) RTTimeLimitUS() uint64 {
+	if c == nil || c.RTTimeLimit == nil {
+		return DefaultRTTimeLimitUS
+	}
+	return c.RTTimeLimit.Microseconds
 }
 
 // DefaultProtectedThreads returns the standard native-thread protection whitelist.

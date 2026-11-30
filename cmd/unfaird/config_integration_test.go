@@ -17,6 +17,9 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	if len(cfg.Profiles) != 5 {
 		t.Fatalf("expected 5 sample profiles, got %d", len(cfg.Profiles))
 	}
+	if got := cfg.RTTimeLimitUS(); got != config.DefaultRTTimeLimitUS {
+		t.Fatalf("sample config rt_time_limit = %d us, want %d us (10s)", got, config.DefaultRTTimeLimitUS)
+	}
 
 	findProf := func(proc config.ProcessIdentity) *config.Profile {
 		t.Helper()

@@ -275,6 +275,7 @@ func (d *Dispatcher) Reload(ctx context.Context, newCfg *config.GlobalConfig) er
 	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
 		d.cfg = newCfg
 		d.enforcer.SetProtected(newCfg.ProtectedThreads)
+		d.enforcer.SetRTTimeLimitUS(newCfg.RTTimeLimitUS())
 		d.compositor.UpdateConfig(newCfg.Compositor)
 		return d.fullResync(loopCtx)
 	})
@@ -438,6 +439,7 @@ func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) 
 		if mp.worker != nil {
 			mp.worker.Stop()
 		}
+		d.enforcer.ForgetProcess(ev.PID)
 		delete(d.managed, ev.PID)
 		d.reconcile(ctx)
 
@@ -509,6 +511,7 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 			if mp.worker != nil {
 				mp.worker.Stop()
 			}
+			d.enforcer.ForgetProcess(pid)
 			delete(d.managed, pid)
 		}
 	}
@@ -686,12 +689,14 @@ func (d *Dispatcher) gracefulShutdown() {
 		if mp.worker != nil {
 			mp.worker.Stop()
 		}
+		d.enforcer.ForgetProcess(pid)
 		delete(d.managed, pid)
 	}
 	for pid, mp := range d.toRemove {
 		if mp.worker != nil {
 			mp.worker.Stop()
 		}
+		d.enforcer.ForgetProcess(pid)
 		delete(d.toRemove, pid)
 	}
 

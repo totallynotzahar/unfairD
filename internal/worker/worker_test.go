@@ -114,6 +114,14 @@ func (s *mockSyscalls) SetAffinity(tid int, cpus []int) error {
 	return nil
 }
 
+func (s *mockSyscalls) GetRTTimeLimit(pid int) (enforcer.Rlimit, error) {
+	return enforcer.Rlimit{Cur: enforcer.RlimInfinity, Max: enforcer.RlimInfinity}, nil
+}
+
+func (s *mockSyscalls) SetRTTimeLimit(pid int, limit enforcer.Rlimit) error {
+	return nil
+}
+
 func (s *mockSyscalls) schedCalls() []int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

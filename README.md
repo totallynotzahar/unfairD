@@ -8,6 +8,7 @@
 * **Consumer > Producer (Compositor State Machine):** Before any workload enters RT, `unfaird` synchronously boosts the active desktop compositor stack (`kwin_wayland` native `SCHED_RR` threads + `Xwayland`, or `Xorg` + `kwin_x11`) strictly above `max(RT)` (clamped below IRQ `FIFO 50`). When RT workloads exit or the daemon stops, all RT workloads revert to `SCHED_OTHER` + `affinity: all` **strictly before** compositor threads are restored from their pre-boost per-TID snapshots.
 * **Safe Real-Time Guarantees:**
   * Always sets `SCHED_RESET_ON_FORK` when applying `SCHED_FIFO` / `SCHED_RR`.
+  * Automatic `RLIMIT_RTTIME` guard (`prlimit64` with `CAP_SYS_RESOURCE`, default `rt_time_limit: "10s"`, supports `0`/`"infinity"`): raises the per-process RT timeout strictly **before** RT promotion so `rtkit-daemon`/PipeWire's 200ms limit does not trigger kernel `SIGKILL` (exit 137), re-checks on rolling resyncs if `rtkit` lowers it again, and restores the original snapshot strictly **after** all threads return to `SCHED_OTHER`.
   * Strict per-TID syscalls (`sched_setscheduler`, `setpriority`, `sched_setaffinity`) with Strict Delta-Check.
   * Strict RT revert sequence per TID: `sched_setscheduler(tid, SCHED_OTHER, 0)` (clearing `SCHED_RESET_ON_FORK`) → `setpriority(PRIO_PROCESS, tid, nice)` → `sched_setaffinity`.
   * Worker `protected_threads` (`SCHED_BATCH`, `FIFO 83`, `RR 2`) protects audio/kernel-adjacent threads without interfering with the compositor state machine.
@@ -95,4 +96,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now unfaird.service
 ```
 
-> **Note on `ananicy-cpp`:** If `ananicy-cpp` is active on your system, stop it or exclude overlapping processes (`sing-box`, `osu!`, `sunshine`, `java`, `moonlight`) before enabling `unfaird` so both daemons do not fight over thread priorities.
+> **Notes on conflicting tools:**
+> * **`ananicy-cpp`:** If `ananicy-cpp` is active, stop it or add a high-priority override file (e.g. `/etc/ananicy.d/99-unfaird.rules` with empty `{ "name": "..." }` entries for `osu!`, `kwin_wayland`, `Xwayland`, `Xorg`, etc.) so both daemons do not fight over thread priorities.
+> * **`gamemoded` / `gamemodeauto`:** Do not wrap `unfaird`-managed games (such as `osu!`) with `gamemoderun` / `gamemodeauto`, as `gamemoded` independently pins CPU affinity and alters priorities/governors.
+> * **`rtkit-daemon` / `RLIMIT_RTTIME`:** Modern audio-using processes (PipeWire/PulseAudio) set `RLIMIT_RTTIME=200ms` via `rtkit`. `unfaird` handles this automatically via `rt_time_limit` (default `"10s"`, requires `CAP_SYS_RESOURCE`, included in `unfaird.service`).
