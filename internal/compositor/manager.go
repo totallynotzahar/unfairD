@@ -1,0 +1,359 @@
+package compositor
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/totallynotzahar/unfairD/internal/config"
+	"github.com/totallynotzahar/unfairD/internal/enforcer"
+	"github.com/totallynotzahar/unfairD/internal/procfs"
+)
+
+// StackKind identifies the active desktop graphical session stack.
+type StackKind string
+
+const (
+	StackNone    StackKind = "none"
+	StackWayland StackKind = "wayland"
+	StackX11     StackKind = "x11"
+)
+
+// TargetRole identifies which graphical daemon a process belongs to.
+type TargetRole string
+
+const (
+	RoleKWinWayland TargetRole = "kwin_wayland"
+	RoleXWayland    TargetRole = "Xwayland"
+	RoleXorg        TargetRole = "Xorg"
+	RoleKWinX11     TargetRole = "kwin_x11"
+)
+
+// DetectedProcess represents a discovered graphical stack daemon.
+type DetectedProcess struct {
+	PID  int        `json:"pid"`
+	Role TargetRole `json:"role"`
+	Comm string     `json:"comm"`
+}
+
+// StackInfo describes the detected compositor processes on the host.
+type StackInfo struct {
+	Kind      StackKind         `json:"kind"`
+	Processes []DetectedProcess `json:"processes,omitempty"`
+}
+
+// SavedThread records the pre-boost scheduling state of a single compositor TID.
+type SavedThread struct {
+	PID        int              `json:"pid"`
+	TID        int              `json:"tid"`
+	Role       TargetRole       `json:"role"`
+	Scheduler  config.Scheduler `json:"scheduler"`
+	RTPriority int              `json:"rt_priority"`
+	Nice       int              `json:"nice"`
+}
+
+// State is a read-only status snapshot exposed to CLI/IPC.
+type State struct {
+	Enabled         bool       `json:"enabled"`
+	Boosted         bool       `json:"boosted"`
+	Stack           StackKind  `json:"stack"`
+	CurrentMaxRT    int        `json:"current_max_rt"`
+	CompositorPrio  int        `json:"compositor_prio"`
+	XWaylandPrio    int        `json:"xwayland_prio"`
+	BoostedTIDCount int        `json:"boosted_tid_count"`
+}
+
+// DetectStack inspects a process list and identifies Wayland (kwin_wayland + Xwayland)
+// or X11 (Xorg + kwin_x11) graphical stack daemons.
+func DetectStack(procs []config.ProcessIdentity) StackInfo {
+	var waylandProcs []DetectedProcess
+	var x11Procs []DetectedProcess
+	hasKWinWayland := false
+	hasX11 := false
+
+	for _, p := range procs {
+		role, ok := classifyProcess(p)
+		if !ok {
+			continue
+		}
+		dp := DetectedProcess{PID: p.PID, Role: role, Comm: p.Comm}
+		switch role {
+		case RoleKWinWayland:
+			hasKWinWayland = true
+			waylandProcs = append(waylandProcs, dp)
+		case RoleXWayland:
+			waylandProcs = append(waylandProcs, dp)
+		case RoleXorg, RoleKWinX11:
+			hasX11 = true
+			x11Procs = append(x11Procs, dp)
+		}
+	}
+
+	if hasKWinWayland {
+		return StackInfo{Kind: StackWayland, Processes: waylandProcs}
+	}
+	if hasX11 {
+		return StackInfo{Kind: StackX11, Processes: x11Procs}
+	}
+	return StackInfo{Kind: StackNone}
+}
+
+func classifyProcess(p config.ProcessIdentity) (TargetRole, bool) {
+	comm := strings.TrimSpace(p.Comm)
+	exeBase := strings.TrimSuffix(filepath.Base(p.Exe), " (deleted)")
+	cmdLower := strings.ToLower(p.Cmdline)
+
+	// Explicitly exclude kwin_wayland_wrapper (never boost the wrapper).
+	if strings.Contains(strings.ToLower(comm), "wrapper") ||
+		strings.Contains(strings.ToLower(exeBase), "wrapper") ||
+		strings.Contains(cmdLower, "kwin_wayland_wrapper") {
+		return "", false
+	}
+
+	if comm == "kwin_wayland" || exeBase == "kwin_wayland" {
+		return RoleKWinWayland, true
+	}
+	if comm == "Xwayland" || exeBase == "Xwayland" {
+		return RoleXWayland, true
+	}
+	if comm == "Xorg" || exeBase == "Xorg" {
+		return RoleXorg, true
+	}
+	if comm == "kwin_x11" || exeBase == "kwin_x11" {
+		return RoleKWinX11, true
+	}
+	return "", false
+}
+
+// Manager implements the Compositor State Machine ("Consumer > Producer").
+// Invariants:
+//   - Never uses worker protected_threads (RespectProtected is always false).
+//   - For kwin_wayland, boosts ONLY already-existing native SCHED_RR threads
+//     (never touches SCHED_OTHER, SCHED_BATCH, or SCHED_FIFO threads).
+//   - Caps priority strictly at cfg.MaxPriority (default 45, always <= 49 < IRQ FF 50).
+//   - Snapshots original per-TID state before first modification and restores strictly from snapshot.
+type Manager struct {
+	mu       sync.Mutex
+	cfg      config.CompositorConfig
+	proc     procfs.Reader
+	enforcer *enforcer.Enforcer
+
+	boosted      bool
+	lastStack    StackKind
+	currentMaxRT int
+	compPrio     int
+	xwayPrio     int
+	snapshots    map[int]SavedThread // keyed by TID
+}
+
+// NewManager creates a Compositor State Machine manager.
+func NewManager(cfg config.CompositorConfig, proc procfs.Reader, enf *enforcer.Enforcer) *Manager {
+	return &Manager{
+		cfg:       cfg,
+		proc:      proc,
+		enforcer:  enf,
+		lastStack: StackNone,
+		snapshots: make(map[int]SavedThread),
+	}
+}
+
+// UpdateConfig updates compositor settings (e.g. on config reload).
+func (m *Manager) UpdateConfig(cfg config.CompositorConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg = cfg
+}
+
+// Status returns the current state snapshot of the compositor manager.
+func (m *Manager) Status() State {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return State{
+		Enabled:         m.cfg.IsEnabled(),
+		Boosted:         m.boosted,
+		Stack:           m.lastStack,
+		CurrentMaxRT:    m.currentMaxRT,
+		CompositorPrio:  m.compPrio,
+		XWaylandPrio:    m.xwayPrio,
+		BoostedTIDCount: len(m.snapshots),
+	}
+}
+
+// EnsureBoost raises compositor thread priorities above maxRT according to the configured ladder:
+//   P_comp = min(max_priority, maxRT + step)
+//   P_xway = min(max_priority, maxRT + xwayland_step)
+// Must be called synchronously BEFORE any target workload enters RT.
+func (m *Manager) EnsureBoost(maxRT int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.cfg.IsEnabled() || maxRT <= 0 {
+		return nil
+	}
+
+	procs, err := m.proc.ListProcesses()
+	if err != nil {
+		return fmt.Errorf("compositor: scan processes: %w", err)
+	}
+	stack := DetectStack(procs)
+	m.lastStack = stack.Kind
+	if stack.Kind == StackNone {
+		return nil
+	}
+
+	compPrio := clampPrio(maxRT+m.cfg.Step, m.cfg.MaxPriority)
+	xwayPrio := clampPrio(maxRT+m.cfg.XWaylandStep, m.cfg.MaxPriority)
+	sched := m.cfg.Scheduler
+	if sched == "" {
+		sched = config.SchedRR
+	}
+
+	var firstErr error
+	for _, dp := range stack.Processes {
+		stats, err := m.proc.ListThreadStats(dp.PID)
+		if err != nil {
+			if procfs.IsNotExist(err) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		targetPrio := compPrio
+		if dp.Role == RoleXWayland || dp.Role == RoleKWinX11 {
+			targetPrio = xwayPrio
+		}
+
+		for _, st := range stats {
+			if !m.shouldManageThread(dp.Role, st) {
+				continue
+			}
+
+			// Snapshot original state ONLY on first touch (never overwrite baseline on ladder updates).
+			if _, exists := m.snapshots[st.TID]; !exists {
+				m.snapshots[st.TID] = SavedThread{
+					PID:        dp.PID,
+					TID:        st.TID,
+					Role:       dp.Role,
+					Scheduler:  st.Scheduler,
+					RTPriority: st.RTPriority,
+					Nice:       st.Nice,
+				}
+			}
+
+			// Never downgrade a native thread that is already at a higher RT priority than targetPrio.
+			if st.Scheduler.IsRT() && st.RTPriority > targetPrio {
+				// Keep original priority if this thread was not previously raised by us above its baseline.
+				if snap := m.snapshots[st.TID]; snap.Scheduler.IsRT() && snap.RTPriority >= targetPrio {
+					continue
+				}
+			}
+
+			_, err := m.enforcer.ApplyThread(st, enforcer.ApplyTarget{
+				Scheduler:        sched,
+				Priority:         targetPrio,
+				RespectProtected: false, // Worker protected_threads NEVER apply to compositor/manager.
+			})
+			if err != nil && !procfs.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+
+	if len(m.snapshots) > 0 {
+		m.boosted = true
+		m.currentMaxRT = maxRT
+		m.compPrio = compPrio
+		m.xwayPrio = xwayPrio
+	}
+
+	return firstErr
+}
+
+// Restore reverts every snapshotted compositor TID back to its exact original
+// (Scheduler, RTPriority, Nice) recorded before boost.
+// Must be called synchronously AFTER all RT workloads have been reverted to SCHED_OTHER.
+func (m *Manager) Restore() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.boosted && len(m.snapshots) == 0 {
+		return nil
+	}
+
+	// Deterministic TID order for reproducible behavior and tests.
+	tids := make([]int, 0, len(m.snapshots))
+	for tid := range m.snapshots {
+		tids = append(tids, tid)
+	}
+	slices.Sort(tids)
+
+	var firstErr error
+	for _, tid := range tids {
+		snap := m.snapshots[tid]
+		cur, err := m.proc.ReadThreadStat(snap.PID, snap.TID)
+		if err != nil {
+			if procfs.IsNotExist(err) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		_, err = m.enforcer.ApplyThread(cur, enforcer.ApplyTarget{
+			Scheduler:        snap.Scheduler,
+			Priority:         snap.RTPriority,
+			Nice:             snap.Nice,
+			RespectProtected: false, // Always restore regardless of worker protected_threads.
+		})
+		if err != nil && !procfs.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	m.snapshots = make(map[int]SavedThread)
+	m.boosted = false
+	m.currentMaxRT = 0
+	m.compPrio = 0
+	m.xwayPrio = 0
+
+	return firstErr
+}
+
+// shouldManageThread enforces the per-role thread selection policy:
+//   - kwin_wayland: ONLY its already-existing native SCHED_RR threads (never SCHED_OTHER or SCHED_BATCH).
+//   - Xwayland / Xorg / kwin_x11: ONLY their working SCHED_OTHER threads (or already-snapshotted TIDs
+//     whose priority is being updated on a ladder change); ignores SCHED_BATCH and native RT threads.
+func (m *Manager) shouldManageThread(role TargetRole, st procfs.ThreadStat) bool {
+	if prev, alreadyManaged := m.snapshots[st.TID]; alreadyManaged && prev.Role == role {
+		return true
+	}
+
+	switch role {
+	case RoleKWinWayland:
+		return st.Scheduler == config.SchedRR
+	case RoleXWayland, RoleXorg, RoleKWinX11:
+		return st.Scheduler == config.SchedOther
+	default:
+		return false
+	}
+}
+
+func clampPrio(prio, maxPrio int) int {
+	if maxPrio <= 0 || maxPrio > config.MaxSafeCompPrio {
+		maxPrio = 45
+	}
+	if prio < 1 {
+		return 1
+	}
+	if prio > maxPrio {
+		return maxPrio
+	}
+	return prio
+}
