@@ -1,0 +1,820 @@
+package dispatcher
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/totallynotzahar/unfairD/internal/compositor"
+	"github.com/totallynotzahar/unfairD/internal/config"
+	"github.com/totallynotzahar/unfairD/internal/enforcer"
+	"github.com/totallynotzahar/unfairD/internal/procfs"
+	"github.com/totallynotzahar/unfairD/internal/sensors"
+	"github.com/totallynotzahar/unfairD/internal/topology"
+	"github.com/totallynotzahar/unfairD/internal/worker"
+)
+
+const defaultShutdownTimeout = 3 * time.Second
+
+// ErrNotRunning is returned when a control request is sent to a stopped Dispatcher.
+var ErrNotRunning = errors.New("dispatcher: not running")
+
+// Options configures a Dispatcher instance.
+type Options struct {
+	Config          *config.GlobalConfig
+	Topology        *topology.Topology
+	Proc            procfs.Reader
+	Enforcer        *enforcer.Enforcer
+	Compositor      *compositor.Manager
+	ProcSource      sensors.ProcessSource
+	PowerSource     sensors.PowerSource
+	Logger          *slog.Logger
+	SelfPID         int
+	ShutdownTimeout time.Duration
+}
+
+// DaemonStatus is a structured runtime snapshot exposed to CLI/IPC (`unfaird status`).
+type DaemonStatus struct {
+	PowerProfile    string           `json:"power_profile"`
+	CompositorStack string           `json:"compositor_stack"`
+	Compositor      compositor.State `json:"compositor"`
+	ActiveTags      []string         `json:"active_tags"`
+	Managed         []worker.Status  `json:"managed"`
+	ResyncCount     int64            `json:"resync_count"`
+}
+
+// InspectResult describes how unfaird classifies and resolves a specific PID (`unfaird inspect`).
+type InspectResult struct {
+	PID         int                    `json:"pid"`
+	Identity    config.ProcessIdentity `json:"identity"`
+	Matched     bool                   `json:"matched"`
+	ProfileName string                 `json:"profile_name,omitempty"`
+	Managed     bool                   `json:"managed"`
+	Contract    *config.Contract       `json:"contract,omitempty"`
+	Worker      *worker.Status         `json:"worker,omitempty"`
+}
+
+// DryRunEntry is a single matched process entry in a read-only dry-run report.
+type DryRunEntry struct {
+	PID      int                    `json:"pid"`
+	Identity config.ProcessIdentity `json:"identity"`
+	Contract config.Contract        `json:"contract"`
+}
+
+// DryRunReport summarizes what unfaird would enforce without touching the OS.
+type DryRunReport struct {
+	PowerProfile    string        `json:"power_profile"`
+	CompositorStack string        `json:"compositor_stack"`
+	ActiveTags      []string      `json:"active_tags"`
+	DesiredMaxRT    int           `json:"desired_max_rt"`
+	Entries         []DryRunEntry `json:"entries"`
+}
+
+type managedProc struct {
+	identity config.ProcessIdentity
+	profile  *config.Profile
+	worker   *worker.Worker
+	current  config.Contract
+	applied  bool
+}
+
+type controlReq struct {
+	fn   func(ctx context.Context) any
+	resp chan any
+}
+
+// Dispatcher is the event-driven state machine coordinating sensors, per-PID workers,
+// Live Hot-Swap reconciliation, and the Compositor State Machine.
+type Dispatcher struct {
+	cfg             *config.GlobalConfig
+	topo            *topology.Topology
+	proc            procfs.Reader
+	enforcer        *enforcer.Enforcer
+	compositor      *compositor.Manager
+	procSource      sensors.ProcessSource
+	powerSource     sensors.PowerSource
+	logger          *slog.Logger
+	selfPID         int
+	shutdownTimeout time.Duration
+
+	powerProfile    string
+	compositorStack compositor.StackKind
+	managed         map[int]*managedProc
+	toRemove        map[int]*managedProc
+	manualOverrides map[string]*config.Policy // keyed by profile name or "pid:<pid>"
+	resyncCount     int64
+
+	cmdCh   chan controlReq
+	readyCh chan struct{}
+	doneCh  chan struct{}
+}
+
+// New constructs a Dispatcher from opts.
+func New(opts Options) (*Dispatcher, error) {
+	if opts.Config == nil {
+		return nil, errors.New("dispatcher: config is required")
+	}
+	if opts.Proc == nil {
+		return nil, errors.New("dispatcher: procfs reader is required")
+	}
+	if opts.Enforcer == nil {
+		return nil, errors.New("dispatcher: enforcer is required")
+	}
+	if opts.Compositor == nil {
+		return nil, errors.New("dispatcher: compositor manager is required")
+	}
+
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	selfPID := opts.SelfPID
+	if selfPID <= 0 {
+		selfPID = os.Getpid()
+	}
+	shutdownTimeout := opts.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownTimeout
+	}
+
+	return &Dispatcher{
+		cfg:             opts.Config,
+		topo:            opts.Topology,
+		proc:            opts.Proc,
+		enforcer:        opts.Enforcer,
+		compositor:      opts.Compositor,
+		procSource:      opts.ProcSource,
+		powerSource:     opts.PowerSource,
+		logger:          logger,
+		selfPID:         selfPID,
+		shutdownTimeout: shutdownTimeout,
+		powerProfile:    sensors.PowerProfileUnknown,
+		compositorStack: compositor.StackNone,
+		managed:         make(map[int]*managedProc),
+		toRemove:        make(map[int]*managedProc),
+		manualOverrides: make(map[string]*config.Policy),
+		cmdCh:           make(chan controlReq),
+		readyCh:         make(chan struct{}),
+		doneCh:          make(chan struct{}),
+	}, nil
+}
+
+// Ready is closed once initial cold-start /proc scan and reconciliation have completed.
+func (d *Dispatcher) Ready() <-chan struct{} {
+	return d.readyCh
+}
+
+// Run starts the dispatcher event loop and blocks until ctx is cancelled,
+// performing a clean RT-first graceful shutdown before returning.
+func (d *Dispatcher) Run(ctx context.Context) error {
+	defer close(d.doneCh)
+
+	// Read initial power profile synchronously before subscribing to changes.
+	if d.powerSource != nil {
+		if prof := d.powerSource.CurrentProfile(); prof != "" {
+			d.powerProfile = prof
+		}
+	}
+
+	// Cold-start one-shot /proc scan and initial reconciliation.
+	if err := d.fullResync(ctx); err != nil {
+		d.logger.Warn("dispatcher: initial /proc resync returned error", "error", err)
+	}
+
+	sensorCtx, cancelSensors := context.WithCancel(ctx)
+	var sensorWG sync.WaitGroup
+
+	procCh := make(chan sensors.ProcEvent, 2048)
+	if d.procSource != nil {
+		sensorWG.Add(1)
+		go func() {
+			defer sensorWG.Done()
+			if err := d.procSource.Run(sensorCtx, procCh); err != nil && sensorCtx.Err() == nil {
+				d.logger.Error("dispatcher: process sensor exited with error", "error", err)
+			}
+		}()
+	}
+
+	powerCh := make(chan string, 32)
+	if d.powerSource != nil {
+		sensorWG.Add(1)
+		go func() {
+			defer sensorWG.Done()
+			if err := d.powerSource.Run(sensorCtx, powerCh); err != nil && sensorCtx.Err() == nil {
+				d.logger.Error("dispatcher: power sensor exited with error", "error", err)
+			}
+		}()
+	}
+
+	close(d.readyCh)
+
+	for {
+		select {
+		case <-ctx.Done():
+			cancelSensors()
+			d.gracefulShutdown()
+			sensorWG.Wait()
+			return nil
+
+		case ev := <-procCh:
+			d.handleProcEvent(ctx, ev)
+
+		case prof := <-powerCh:
+			if prof != "" && prof != d.powerProfile {
+				d.logger.Info("dispatcher: power profile changed", "from", d.powerProfile, "to", prof)
+				d.powerProfile = prof
+				d.reconcile(ctx)
+			}
+
+		case req := <-d.cmdCh:
+			req.resp <- req.fn(ctx)
+		}
+	}
+}
+
+// Status returns a live status snapshot from the running dispatcher.
+func (d *Dispatcher) Status(ctx context.Context) (DaemonStatus, error) {
+	res, err := d.doControl(ctx, func(_ context.Context) any {
+		return d.buildStatus()
+	})
+	if err != nil {
+		return DaemonStatus{}, err
+	}
+	return res.(DaemonStatus), nil
+}
+
+// Inspect inspects a single PID and returns its match status, resolved contract, and worker metrics.
+func (d *Dispatcher) Inspect(ctx context.Context, pid int) (InspectResult, error) {
+	type inspectResp struct {
+		res InspectResult
+		err error
+	}
+	raw, err := d.doControl(ctx, func(_ context.Context) any {
+		r, e := d.inspectPID(pid)
+		return inspectResp{res: r, err: e}
+	})
+	if err != nil {
+		return InspectResult{}, err
+	}
+	out := raw.(inspectResp)
+	return out.res, out.err
+}
+
+// Reload atomically replaces the active configuration, updates Enforcer & Compositor settings,
+// runs a full /proc resync, and reconciles all workers with strict Live Hot-Swap ordering.
+func (d *Dispatcher) Reload(ctx context.Context, newCfg *config.GlobalConfig) error {
+	if newCfg == nil {
+		return errors.New("dispatcher: reload config is nil")
+	}
+	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
+		d.cfg = newCfg
+		d.enforcer.SetProtected(newCfg.ProtectedThreads)
+		d.compositor.UpdateConfig(newCfg.Compositor)
+		return d.fullResync(loopCtx)
+	})
+	if err != nil {
+		return err
+	}
+	if raw == nil {
+		return nil
+	}
+	return raw.(error)
+}
+
+// SetManualOverride sets (or clears, when pol == nil) a manual policy override
+// for a profile name or "pid:<N>" target and reconciles immediately.
+func (d *Dispatcher) SetManualOverride(ctx context.Context, target string, pol *config.Policy) error {
+	_, err := d.doControl(ctx, func(loopCtx context.Context) any {
+		if pol == nil {
+			delete(d.manualOverrides, target)
+		} else {
+			cp := *pol
+			d.manualOverrides[target] = &cp
+		}
+		d.reconcile(loopCtx)
+		return nil
+	})
+	return err
+}
+
+// TriggerResync requests an immediate full /proc scan and reconciliation.
+func (d *Dispatcher) TriggerResync(ctx context.Context) error {
+	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
+		return d.fullResync(loopCtx)
+	})
+	if err != nil {
+		return err
+	}
+	if raw == nil {
+		return nil
+	}
+	return raw.(error)
+}
+
+// DryRun evaluates the current system /proc state against cfg without issuing any syscalls.
+// Safe to call standalone (without Run) for `unfaird dry-run`.
+func DryRun(cfg *config.GlobalConfig, proc procfs.Reader, powerProfile string, selfPID int) (DryRunReport, error) {
+	if cfg == nil {
+		return DryRunReport{}, errors.New("dispatcher: config is required")
+	}
+	if proc == nil {
+		return DryRunReport{}, errors.New("dispatcher: procfs reader is required")
+	}
+	if selfPID <= 0 {
+		selfPID = os.Getpid()
+	}
+	if powerProfile == "" {
+		powerProfile = sensors.PowerProfileUnknown
+	}
+
+	procs, err := proc.ListProcesses()
+	if err != nil {
+		return DryRunReport{}, fmt.Errorf("dispatcher: dry-run scan /proc: %w", err)
+	}
+	stack := compositor.DetectStack(procs)
+
+	type matchedItem struct {
+		identity config.ProcessIdentity
+		profile  *config.Profile
+	}
+	var matched []matchedItem
+	activeTagSet := make(map[string]struct{})
+	for _, p := range procs {
+		prof := cfg.MatchProcessWithSelfPID(p, selfPID)
+		if prof == nil {
+			continue
+		}
+		matched = append(matched, matchedItem{identity: p, profile: prof})
+		for _, tag := range prof.Tags {
+			activeTagSet[tag] = struct{}{}
+		}
+	}
+	slices.SortFunc(matched, func(a, b matchedItem) int {
+		return a.identity.PID - b.identity.PID
+	})
+
+	env := config.EnvContext{
+		PowerProfile:    powerProfile,
+		ActiveTags:      activeTagSet,
+		CompositorStack: string(stack.Kind),
+	}
+
+	report := DryRunReport{
+		PowerProfile:    powerProfile,
+		CompositorStack: string(stack.Kind),
+		ActiveTags:      sortedKeys(activeTagSet),
+		Entries:         make([]DryRunEntry, 0, len(matched)),
+	}
+	for _, item := range matched {
+		c := config.Resolve(cfg, item.profile, env)
+		if c.Scheduler.IsRT() && c.CompositorBoost && c.Priority > report.DesiredMaxRT {
+			report.DesiredMaxRT = c.Priority
+		}
+		report.Entries = append(report.Entries, DryRunEntry{
+			PID:      item.identity.PID,
+			Identity: item.identity,
+			Contract: c,
+		})
+	}
+	return report, nil
+}
+
+func (d *Dispatcher) doControl(ctx context.Context, fn func(context.Context) any) (any, error) {
+	resp := make(chan any, 1)
+	select {
+	case d.cmdCh <- controlReq{fn: fn, resp: resp}:
+	case <-d.doneCh:
+		return nil, ErrNotRunning
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	select {
+	case v := <-resp:
+		return v, nil
+	case <-d.doneCh:
+		return nil, ErrNotRunning
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) {
+	switch ev.Kind {
+	case sensors.ProcEventFork:
+		// Notify worker for child_tgid non-blockingly so Netlink reading never stalls.
+		if mp, ok := d.managed[ev.PID]; ok && mp.worker != nil {
+			mp.worker.NotifyFork()
+			return
+		}
+		// If a managed process forked a brand-new child process (child_pid == child_tgid != parent_tgid)
+		// that did not exec, inspect it so forked workers can be matched immediately.
+		if ev.PID > 0 && ev.PID == ev.TID && ev.PID != ev.ParentPID {
+			if _, parentManaged := d.managed[ev.ParentPID]; parentManaged {
+				d.inspectAndMatchExec(ctx, ev.PID)
+			}
+		}
+
+	case sensors.ProcEventExec:
+		d.inspectAndMatchExec(ctx, ev.PID)
+
+	case sensors.ProcEventExit:
+		// CRITICAL: only terminate the worker when the thread group leader exits
+		// (process_pid == process_tgid). Auxiliary thread exits (.NET/JVM thread pools)
+		// must NEVER kill the worker.
+		if !ev.IsProcessExit() {
+			return
+		}
+		mp, ok := d.managed[ev.PID]
+		if !ok {
+			return
+		}
+		if mp.worker != nil {
+			mp.worker.Stop()
+		}
+		delete(d.managed, ev.PID)
+		d.reconcile(ctx)
+
+	case sensors.ProcEventResync:
+		d.logger.Warn("dispatcher: process event resync requested", "reason", ev.Reason)
+		if err := d.fullResync(ctx); err != nil {
+			d.logger.Warn("dispatcher: resync failed", "error", err)
+		}
+	}
+}
+
+func (d *Dispatcher) inspectAndMatchExec(ctx context.Context, pid int) {
+	if pid <= 0 || pid == d.selfPID {
+		return
+	}
+	id, err := d.proc.ReadProcess(pid)
+	if err != nil {
+		if !procfs.IsNotExist(err) {
+			d.logger.Debug("dispatcher: read exec process failed", "pid", pid, "error", err)
+		}
+		return
+	}
+
+	// Update cached compositor stack if a graphical stack daemon just started.
+	if stack := compositor.DetectStack([]config.ProcessIdentity{id}); stack.Kind != compositor.StackNone {
+		d.compositorStack = stack.Kind
+	}
+
+	prof := d.cfg.MatchProcessWithSelfPID(id, d.selfPID)
+	if prof == nil {
+		if old, exists := d.managed[pid]; exists {
+			delete(d.managed, pid)
+			d.toRemove[pid] = old
+			d.reconcile(ctx)
+		}
+		return
+	}
+
+	if existing, exists := d.managed[pid]; exists {
+		existing.identity = id
+		existing.profile = prof
+	} else {
+		d.managed[pid] = &managedProc{
+			identity: id,
+			profile:  prof,
+		}
+	}
+	d.reconcile(ctx)
+}
+
+func (d *Dispatcher) fullResync(ctx context.Context) error {
+	procs, err := d.proc.ListProcesses()
+	if err != nil {
+		return fmt.Errorf("dispatcher: full /proc resync: %w", err)
+	}
+	d.resyncCount++
+
+	stack := compositor.DetectStack(procs)
+	d.compositorStack = stack.Kind
+
+	alive := make(map[int]config.ProcessIdentity, len(procs))
+	for _, p := range procs {
+		alive[p.PID] = p
+	}
+
+	// 1. Clean up workers whose PIDs vanished while events were missed.
+	for pid, mp := range d.managed {
+		if _, ok := alive[pid]; !ok {
+			if mp.worker != nil {
+				mp.worker.Stop()
+			}
+			delete(d.managed, pid)
+		}
+	}
+
+	// 2. Match every live process against the active configuration.
+	for _, p := range procs {
+		prof := d.cfg.MatchProcessWithSelfPID(p, d.selfPID)
+		if prof == nil {
+			if old, exists := d.managed[p.PID]; exists {
+				delete(d.managed, p.PID)
+				d.toRemove[p.PID] = old
+			}
+			continue
+		}
+		if existing, exists := d.managed[p.PID]; exists {
+			existing.identity = p
+			existing.profile = prof
+		} else {
+			d.managed[p.PID] = &managedProc{
+				identity: p,
+				profile:  prof,
+			}
+		}
+	}
+
+	d.reconcile(ctx)
+	return nil
+}
+
+// reconcile computes contracts for all managed processes and applies transitions
+// using a strict synchronous ack-barrier:
+//
+//	Phase 1 (RT Exit / Downgrade): revert exiting/unmatched RT workers -> wait for ack from ALL.
+//	Phase 2 (Compositor):          EnsureBoost(desiredMaxRT) if desiredMaxRT > 0,
+//	                               OR Restore() if desiredMaxRT == 0 (strictly AFTER Phase 1 acks).
+//	Phase 3 (RT Entry / Updates):  apply RT & normal contracts -> wait for ack from ALL
+//	                               (strictly AFTER Phase 2 EnsureBoost completes).
+func (d *Dispatcher) reconcile(ctx context.Context) {
+	activeTags := d.collectActiveTags()
+	pids := d.sortedManagedPIDs()
+
+	desired := make(map[int]config.Contract, len(pids))
+	desiredMaxRT := 0
+
+	for _, pid := range pids {
+		mp := d.managed[pid]
+		env := config.EnvContext{
+			PowerProfile:    d.powerProfile,
+			ActiveTags:      activeTags,
+			CompositorStack: string(d.compositorStack),
+			ManualOverride:  d.manualOverrideFor(pid, mp.profile.Name),
+		}
+		c := config.Resolve(d.cfg, mp.profile, env)
+		desired[pid] = c
+		if c.Scheduler.IsRT() && c.CompositorBoost && c.Priority > desiredMaxRT {
+			desiredMaxRT = c.Priority
+		}
+	}
+
+	// Phase 1A: Revert and stop live processes that are no longer matched (e.g. after exec or reload).
+	if len(d.toRemove) > 0 {
+		remPIDs := make([]int, 0, len(d.toRemove))
+		for pid := range d.toRemove {
+			remPIDs = append(remPIDs, pid)
+		}
+		slices.Sort(remPIDs)
+
+		for _, pid := range remPIDs {
+			mp := d.toRemove[pid]
+			if mp.worker != nil {
+				if mp.applied && (mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll) {
+					revert := safeRevertContract(mp.profile.Name)
+					if err := mp.worker.UpdateContract(ctx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
+						d.logger.Warn("dispatcher: revert unmatched worker failed", "pid", pid, "error", err)
+					}
+				}
+				mp.worker.Stop()
+			}
+			delete(d.toRemove, pid)
+		}
+	}
+
+	// Phase 1B: Synchronously downgrade/exit any worker leaving RT or reducing its RT priority
+	// and wait for every ack BEFORE touching the compositor.
+	for _, pid := range pids {
+		mp := d.managed[pid]
+		want := desired[pid]
+		if mp.worker == nil || !mp.applied {
+			continue
+		}
+		leavingRT := mp.current.Scheduler.IsRT() && !want.Scheduler.IsRT()
+		loweringRT := mp.current.Scheduler.IsRT() && want.Scheduler.IsRT() && want.Priority < mp.current.Priority
+		if !leavingRT && !loweringRT {
+			continue
+		}
+
+		if err := mp.worker.UpdateContract(ctx, want); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
+			d.logger.Warn("dispatcher: RT downgrade ack failed", "pid", pid, "error", err)
+		}
+		mp.current = want
+		mp.applied = true
+	}
+
+	// Phase 2: Update Compositor State Machine.
+	// - Entering RT / changing ladder step: EnsureBoost completes synchronously BEFORE Phase 3.
+	// - Leaving RT completely: Restore runs strictly AFTER Phase 1B acks from all RT workers.
+	compState := d.compositor.Status()
+	if desiredMaxRT > 0 {
+		if !compState.Boosted || compState.CurrentMaxRT != desiredMaxRT {
+			if err := d.compositor.EnsureBoost(desiredMaxRT); err != nil {
+				d.logger.Warn("dispatcher: compositor EnsureBoost failed", "max_rt", desiredMaxRT, "error", err)
+			}
+		}
+	} else if compState.Boosted {
+		if err := d.compositor.Restore(); err != nil {
+			d.logger.Warn("dispatcher: compositor Restore failed", "error", err)
+		}
+	}
+
+	// Phase 3: Start new workers and synchronously apply remaining/RT-entry contracts.
+	for _, pid := range pids {
+		mp := d.managed[pid]
+		want := desired[pid]
+		if mp.worker == nil {
+			mp.worker = worker.New(mp.identity, d.enforcer, d.topo, d.logger)
+		}
+
+		needsApply := !mp.applied ||
+			!mp.current.EqualTarget(want) ||
+			mp.current.WorkerMode != want.WorkerMode ||
+			mp.current.DebounceMS != want.DebounceMS ||
+			mp.current.ResyncMS != want.ResyncMS
+
+		if needsApply {
+			if err := mp.worker.UpdateContract(ctx, want); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
+				d.logger.Warn("dispatcher: apply contract failed", "pid", pid, "profile", mp.profile.Name, "error", err)
+			}
+			mp.current = want
+			mp.applied = true
+		} else {
+			mp.current = want
+		}
+	}
+}
+
+// gracefulShutdown enforces the strict shutdown invariant:
+//  1. Synchronously revert all active RT (and pinned) workers to SCHED_OTHER + affinity: all
+//     and wait for ack from every worker.
+//  2. Stop all worker goroutines so no further syscalls can fire.
+//  3. Restore compositor threads strictly from snapshot.
+func (d *Dispatcher) gracefulShutdown() {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+	defer cancel()
+
+	pids := d.sortedManagedPIDs()
+
+	// Step 1: Synchronous RT/affinity revert with ack barrier for every affected worker.
+	for _, pid := range pids {
+		mp := d.managed[pid]
+		if mp.worker == nil || !mp.applied {
+			continue
+		}
+		if mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll {
+			revert := safeRevertContract(mp.profile.Name)
+			if err := mp.worker.UpdateContract(shutdownCtx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
+				d.logger.Warn("dispatcher: shutdown revert failed", "pid", pid, "error", err)
+			}
+			mp.current = revert
+		}
+	}
+
+	// Step 2: Stop every worker goroutine and wait until fully exited.
+	for _, pid := range pids {
+		mp := d.managed[pid]
+		if mp.worker != nil {
+			mp.worker.Stop()
+		}
+		delete(d.managed, pid)
+	}
+	for pid, mp := range d.toRemove {
+		if mp.worker != nil {
+			mp.worker.Stop()
+		}
+		delete(d.toRemove, pid)
+	}
+
+	// Step 3: Restore compositor threads strictly AFTER all RT workers have reverted and stopped.
+	if err := d.compositor.Restore(); err != nil {
+		d.logger.Warn("dispatcher: shutdown compositor Restore failed", "error", err)
+	}
+}
+
+func (d *Dispatcher) buildStatus() DaemonStatus {
+	pids := d.sortedManagedPIDs()
+	managed := make([]worker.Status, 0, len(pids))
+	for _, pid := range pids {
+		mp := d.managed[pid]
+		if mp.worker != nil {
+			managed = append(managed, mp.worker.Status())
+		}
+	}
+	return DaemonStatus{
+		PowerProfile:    d.powerProfile,
+		CompositorStack: string(d.compositorStack),
+		Compositor:      d.compositor.Status(),
+		ActiveTags:      sortedKeys(d.collectActiveTags()),
+		Managed:         managed,
+		ResyncCount:     d.resyncCount,
+	}
+}
+
+func (d *Dispatcher) inspectPID(pid int) (InspectResult, error) {
+	if mp, ok := d.managed[pid]; ok {
+		c := mp.current
+		var ws *worker.Status
+		if mp.worker != nil {
+			st := mp.worker.Status()
+			ws = &st
+		}
+		return InspectResult{
+			PID:         pid,
+			Identity:    mp.identity,
+			Matched:     true,
+			ProfileName: mp.profile.Name,
+			Managed:     true,
+			Contract:    &c,
+			Worker:      ws,
+		}, nil
+	}
+
+	id, err := d.proc.ReadProcess(pid)
+	if err != nil {
+		return InspectResult{}, err
+	}
+	prof := d.cfg.MatchProcessWithSelfPID(id, d.selfPID)
+	if prof == nil {
+		return InspectResult{
+			PID:      pid,
+			Identity: id,
+			Matched:  false,
+			Managed:  false,
+		}, nil
+	}
+
+	env := config.EnvContext{
+		PowerProfile:    d.powerProfile,
+		ActiveTags:      d.collectActiveTags(),
+		CompositorStack: string(d.compositorStack),
+		ManualOverride:  d.manualOverrideFor(pid, prof.Name),
+	}
+	c := config.Resolve(d.cfg, prof, env)
+	return InspectResult{
+		PID:         pid,
+		Identity:    id,
+		Matched:     true,
+		ProfileName: prof.Name,
+		Managed:     false,
+		Contract:    &c,
+	}, nil
+}
+
+func (d *Dispatcher) collectActiveTags() map[string]struct{} {
+	tags := make(map[string]struct{})
+	for _, mp := range d.managed {
+		for _, tag := range mp.profile.Tags {
+			tags[tag] = struct{}{}
+		}
+	}
+	return tags
+}
+
+func (d *Dispatcher) sortedManagedPIDs() []int {
+	pids := make([]int, 0, len(d.managed))
+	for pid := range d.managed {
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	return pids
+}
+
+func (d *Dispatcher) manualOverrideFor(pid int, profileName string) *config.Policy {
+	if pol, ok := d.manualOverrides["pid:"+strconv.Itoa(pid)]; ok {
+		return pol
+	}
+	if pol, ok := d.manualOverrides[profileName]; ok {
+		return pol
+	}
+	return nil
+}
+
+func safeRevertContract(profileName string) config.Contract {
+	return config.Contract{
+		ProfileName: profileName,
+		Scheduler:   config.SchedOther,
+		Priority:    0,
+		Nice:        0,
+		Affinity:    topology.RoleAll,
+		WorkerMode:  config.WorkerOneshot,
+	}
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

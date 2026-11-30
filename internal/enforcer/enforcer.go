@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/procfs"
@@ -38,6 +39,7 @@ type ApplyResult struct {
 
 // Enforcer applies scheduling policies and CPU affinity strictly per TID with Delta-Check.
 type Enforcer struct {
+	mu        sync.RWMutex
 	proc      procfs.Reader
 	ops       SyscallOps
 	protected []config.ProtectedThreadRule
@@ -56,17 +58,23 @@ func New(proc procfs.Reader, ops SyscallOps, protected []config.ProtectedThreadR
 
 // SetSelfPID overrides the self-protection PID (for deterministic unit tests).
 func (e *Enforcer) SetSelfPID(pid int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.selfPID = pid
 }
 
 // SetProtected updates the worker protected-thread whitelist (e.g. on config reload).
 func (e *Enforcer) SetProtected(rules []config.ProtectedThreadRule) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.protected = slices.Clone(rules)
 }
 
 // IsProtected reports whether st matches any configured protected_threads rule.
 // NOTE: This check is used ONLY for regular workers (RespectProtected=true), never for compositor/manager.
 func (e *Enforcer) IsProtected(st procfs.ThreadStat) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	for _, rule := range e.protected {
 		if st.Scheduler != rule.Scheduler {
 			continue
@@ -85,7 +93,10 @@ func (e *Enforcer) IsProtected(st procfs.ThreadStat) bool {
 // ApplyProcess enumerates every TID of pid and applies target per TID with Strict Delta-Check.
 func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error) {
 	var res ApplyResult
-	if pid <= 0 || (e.selfPID > 0 && pid == e.selfPID) {
+	e.mu.RLock()
+	selfPID := e.selfPID
+	e.mu.RUnlock()
+	if pid <= 0 || (selfPID > 0 && pid == selfPID) {
 		return res, nil
 	}
 
