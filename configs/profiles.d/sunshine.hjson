@@ -1,0 +1,39 @@
+# Sunshine game streaming host profile
+# Base (balanced): NICE -20 across all cores.
+# Performance: Live Hot-Swap to FIFO 2 across all cores with compositor boost
+# so Sunshine stays strictly above osu! (FIFO 1) while compositor sits above both.
+{
+  name: "sunshine"
+  enabled: true
+  priority_order: 110
+  tags: ["streaming", "rt_sensitive"]
+  worker_mode: "rolling"
+  debounce_ms: 100
+  resync_ms: 1000
+
+  match: {
+    comm_regex: "^sunshine$"
+    exclude_cmdline_regex: "(sunshine-setup|unfaird)"
+  }
+
+  base: {
+    scheduler: "OTHER"
+    nice: -20
+    affinity: "all"
+  }
+
+  overrides: [
+    {
+      when: {
+        power_profile: ["performance"]
+      }
+      policy: {
+        scheduler: "FIFO"
+        priority: 2
+        affinity: "all"
+        compositor_boost: true
+      }
+      reason: "keep Sunshine (FIFO 2) above RT games while allowing full CPU pool"
+    }
+  ]
+}

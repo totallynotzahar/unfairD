@@ -1,0 +1,43 @@
+[Unit]
+Description=unfairD — Context-Aware Event-Driven CPU Scheduler Daemon
+Documentation=https://github.com/totallynotzahar/unfairD
+After=dbus.service power-profiles-daemon.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+User=unfaird
+Group=unfaird
+RuntimeDirectory=unfaird
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/unfaird daemon --config /etc/unfaird/config.hjson
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+
+# Capabilities required for:
+#   CAP_SYS_NICE   - per-TID sched_setscheduler / setpriority / sched_setaffinity
+#   CAP_NET_ADMIN  - Netlink CN_IDX_PROC subscription & SO_RCVBUFFORCE
+#   CAP_SYS_PTRACE - reading /proc/<pid>/exe across users
+AmbientCapabilities=CAP_SYS_NICE CAP_NET_ADMIN CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_NICE CAP_NET_ADMIN CAP_SYS_PTRACE
+
+# Hardening.
+# IMPORTANT: PrivateUsers and PrivateNetwork MUST NOT be enabled — both break
+# Linux Netlink CN_IDX_PROC (PROC_EVENTS) subscription with EPERM.
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=no
+
+[Install]
+WantedBy=multi-user.target

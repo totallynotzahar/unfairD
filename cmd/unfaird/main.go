@@ -1,13 +1,35 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
 
+	"github.com/totallynotzahar/unfairD/internal/compositor"
+	"github.com/totallynotzahar/unfairD/internal/config"
+	"github.com/totallynotzahar/unfairD/internal/dispatcher"
+	"github.com/totallynotzahar/unfairD/internal/enforcer"
+	"github.com/totallynotzahar/unfairD/internal/ipc"
+	"github.com/totallynotzahar/unfairD/internal/procfs"
+	"github.com/totallynotzahar/unfairD/internal/sensors"
 	"github.com/totallynotzahar/unfairD/internal/topology"
 )
 
-const version = "0.1.0-dev"
+const (
+	version           = "0.1.0"
+	defaultConfigPath = "/etc/unfaird/config.hjson"
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -15,26 +37,76 @@ func main() {
 		os.Exit(1)
 	}
 
-	switch os.Args[1] {
+	var err error
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	switch cmd {
 	case "version", "--version", "-v":
 		fmt.Printf("unfaird %s\n", version)
+		return
+	case "help", "--help", "-h":
+		printUsage()
+		return
 	case "topology":
-		if err := runTopology(); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
+		err = runTopology(args)
+	case "dry-run":
+		err = runDryRun(args)
+	case "daemon":
+		err = runDaemon(args)
+	case "status":
+		err = runStatus(args)
+	case "inspect":
+		err = runInspect(args)
+	case "reload":
+		err = runReload(args)
+	case "override":
+		err = runOverride(args)
 	default:
-		fmt.Fprintf(os.Stderr, "command %q is not implemented yet (planned in Stage 4)\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
 		printUsage()
 		os.Exit(2)
 	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 }
 
-func runTopology() error {
+func printUsage() {
+	fmt.Fprintln(os.Stderr, "Usage: unfaird <command> [flags]")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "Standalone commands (no daemon required):")
+	fmt.Fprintln(os.Stderr, "  topology   Inspect sysfs CPU topology and semantic core roles")
+	fmt.Fprintln(os.Stderr, "  dry-run    Evaluate config against live /proc without modifying any process")
+	fmt.Fprintln(os.Stderr, "  version    Print unfaird version")
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintln(os.Stderr, "Daemon & IPC control commands:")
+	fmt.Fprintln(os.Stderr, "  daemon     Run the adaptive CPU scheduler daemon")
+	fmt.Fprintln(os.Stderr, "  status     Query live daemon status over Unix socket")
+	fmt.Fprintln(os.Stderr, "  inspect    Inspect how the daemon classifies and schedules a PID")
+	fmt.Fprintln(os.Stderr, "  reload     Reload HJSON configuration live")
+	fmt.Fprintln(os.Stderr, "  override   Apply or clear a manual policy override for a profile or PID")
+}
+
+// --- Standalone Commands ---
+
+func runTopology(args []string) error {
+	fs := flag.NewFlagSet("topology", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output topology as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
 	topo, err := topology.Discover()
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return printJSON(topo)
+	}
+
 	fmt.Printf("Detection method : %s\n", topo.DetectionMethod)
 	fmt.Printf("Hybrid CPU       : %v\n", topo.Hybrid)
 	fmt.Printf("all              : %s (%d CPUs)\n", topology.FormatCPUList(topo.All), len(topo.All))
@@ -45,15 +117,515 @@ func runTopology() error {
 	} else {
 		fmt.Printf("e_cores          : none (falls back to all)\n")
 	}
-	if len(topo.L3Domains) > 0 {
-		for i, dom := range topo.L3Domains {
-			fmt.Printf("l3_domain[%d]     : %s\n", i, topology.FormatCPUList(dom))
+	for i, dom := range topo.L3Domains {
+		fmt.Printf("l3_domain[%d]     : %s\n", i, topology.FormatCPUList(dom))
+	}
+	return nil
+}
+
+func runDryRun(args []string) error {
+	fs := flag.NewFlagSet("dry-run", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+	powerProf := fs.String("power-profile", "", "override power profile (auto-detected via D-Bus if omitted)")
+	asJSON := fs.Bool("json", false, "output dry-run report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	activePower := strings.TrimSpace(*powerProf)
+	if activePower == "" {
+		quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+		activePower = sensors.NewDBusPowerSensor(quiet).CurrentProfile()
+	}
+
+	report, err := dispatcher.DryRun(cfg, procfs.NewLinuxReader(), activePower, os.Getpid())
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(report)
+	}
+
+	fmt.Printf("Config           : %s (%d profiles loaded)\n", cfg.ConfigPath, len(cfg.Profiles))
+	fmt.Printf("Power profile    : %s\n", report.PowerProfile)
+	fmt.Printf("Compositor stack : %s\n", report.CompositorStack)
+	fmt.Printf("Active tags      : %s\n", formatListOrNone(report.ActiveTags))
+	fmt.Printf("Desired max RT   : %d\n", report.DesiredMaxRT)
+	fmt.Printf("Matched procs    : %d\n", len(report.Entries))
+
+	for _, entry := range report.Entries {
+		fmt.Printf("\n  PID %-6d %-16s profile=%-12s mode=%-7s -> %s (comp_boost=%v)\n",
+			entry.PID,
+			entry.Identity.Comm,
+			entry.Contract.ProfileName,
+			entry.Contract.WorkerMode,
+			entry.Contract.Policy().String(),
+			entry.Contract.CompositorBoost,
+		)
+		for _, step := range entry.Contract.Trace {
+			if step.Reason != "" {
+				fmt.Printf("      [%s] %s (%s)\n", step.Stage, step.Summary, step.Reason)
+			} else {
+				fmt.Printf("      [%s] %s\n", step.Stage, step.Summary)
+			}
 		}
 	}
 	return nil
 }
 
-func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: unfaird <command> [flags]")
-	fmt.Fprintln(os.Stderr, "Commands: topology, version (daemon, status, inspect, dry-run, reload, override — coming in Stage 4)")
+// --- Daemon ---
+
+type daemonIPCHandler struct {
+	mu      sync.Mutex
+	cfgPath string
+	disp    *dispatcher.Dispatcher
+	logger  *slog.Logger
+}
+
+func (h *daemonIPCHandler) Status(ctx context.Context) (dispatcher.DaemonStatus, error) {
+	return h.disp.Status(ctx)
+}
+
+func (h *daemonIPCHandler) Inspect(ctx context.Context, pid int) (dispatcher.InspectResult, error) {
+	return h.disp.Inspect(ctx, pid)
+}
+
+func (h *daemonIPCHandler) Reload(ctx context.Context, configPath string) (ipc.ReloadResult, error) {
+	h.mu.Lock()
+	path := h.cfgPath
+	if strings.TrimSpace(configPath) != "" {
+		path = configPath
+	}
+	h.mu.Unlock()
+
+	newCfg, err := config.Load(path)
+	if err != nil {
+		return ipc.ReloadResult{}, err
+	}
+	if err := h.disp.Reload(ctx, newCfg); err != nil {
+		return ipc.ReloadResult{}, err
+	}
+
+	h.mu.Lock()
+	h.cfgPath = path
+	h.mu.Unlock()
+
+	h.logger.Info("daemon: configuration reloaded", "path", path, "profiles", len(newCfg.Profiles))
+	return ipc.ReloadResult{
+		ConfigPath:     path,
+		ProfilesLoaded: len(newCfg.Profiles),
+	}, nil
+}
+
+func (h *daemonIPCHandler) Override(ctx context.Context, target string, pol *config.Policy, clear bool) (ipc.OverrideResult, error) {
+	var applied *config.Policy
+	if !clear {
+		if pol == nil {
+			return ipc.OverrideResult{}, errors.New("override requires policy or --clear")
+		}
+		cp := *pol
+		applied = &cp
+	}
+	if err := h.disp.SetManualOverride(ctx, target, applied); err != nil {
+		return ipc.OverrideResult{}, err
+	}
+	return ipc.OverrideResult{
+		Target:  target,
+		Cleared: clear,
+		Policy:  applied,
+	}, nil
+}
+
+func runDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+	socketOverride := fs.String("socket", "", "override Unix control socket path")
+	logLevelOverride := fs.String("log-level", "", "override log level (debug, info, warn, error)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	socketPath := cfg.SocketPath
+	if strings.TrimSpace(*socketOverride) != "" {
+		socketPath = strings.TrimSpace(*socketOverride)
+	}
+	levelStr := cfg.LogLevel
+	if strings.TrimSpace(*logLevelOverride) != "" {
+		levelStr = strings.TrimSpace(*logLevelOverride)
+	}
+
+	logger := newLogger(levelStr)
+	logger.Info("unfaird starting",
+		"version", version,
+		"config", cfg.ConfigPath,
+		"profiles", len(cfg.Profiles),
+		"socket", socketPath,
+	)
+
+	topo, err := topology.Discover()
+	if err != nil {
+		return fmt.Errorf("discover CPU topology: %w", err)
+	}
+	logger.Info("CPU topology discovered",
+		"method", topo.DetectionMethod,
+		"hybrid", topo.Hybrid,
+		"all", topology.FormatCPUList(topo.All),
+		"p_cores_phys", topology.FormatCPUList(topo.PCoresPhys),
+		"e_cores", topology.FormatCPUList(topo.ECores),
+	)
+
+	proc := procfs.NewLinuxReader()
+	enf := enforcer.New(proc, enforcer.NewLinuxSyscalls(), cfg.ProtectedThreads)
+	comp := compositor.NewManager(cfg.Compositor, proc, enf)
+	netlinkSensor := sensors.NewNetlinkProcSensor()
+	powerSensor := sensors.NewDBusPowerSensor(logger)
+
+	disp, err := dispatcher.New(dispatcher.Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        proc,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  netlinkSensor,
+		PowerSource: powerSensor,
+		Logger:      logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	handler := &daemonIPCHandler{
+		cfgPath: *cfgPath,
+		disp:    disp,
+		logger:  logger,
+	}
+	ipcSrv, err := ipc.NewServer(socketPath, handler, logger)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Graceful shutdown on SIGINT/SIGTERM; live config reload on SIGHUP (systemd ExecReload).
+	termCh := make(chan os.Signal, 2)
+	signal.Notify(termCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(termCh)
+
+	hupCh := make(chan os.Signal, 2)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := disp.Run(ctx); err != nil {
+			errCh <- fmt.Errorf("dispatcher: %w", err)
+			cancel()
+		}
+	}()
+
+	// Wait for initial cold-start scan before exposing the control socket.
+	select {
+	case <-disp.Ready():
+	case err := <-errCh:
+		cancel()
+		wg.Wait()
+		return err
+	case sig := <-termCh:
+		logger.Info("received signal during startup, shutting down", "signal", sig.String())
+		cancel()
+		wg.Wait()
+		return nil
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := ipcSrv.Serve(ctx); err != nil {
+			errCh <- fmt.Errorf("ipc server: %w", err)
+			cancel()
+		}
+	}()
+
+	var runErr error
+	for {
+		select {
+		case sig := <-termCh:
+			logger.Info("received shutdown signal, reverting RT workloads before compositor restore", "signal", sig.String())
+			cancel()
+			wg.Wait()
+			return runErr
+
+		case <-hupCh:
+			logger.Info("received SIGHUP, reloading configuration")
+			reloadCtx, reloadCancel := context.WithTimeout(ctx, 10*time.Second)
+			res, err := handler.Reload(reloadCtx, "")
+			reloadCancel()
+			if err != nil {
+				logger.Error("SIGHUP reload failed; keeping previous configuration", "error", err)
+			} else {
+				logger.Info("SIGHUP reload succeeded", "path", res.ConfigPath, "profiles", res.ProfilesLoaded)
+			}
+
+		case err := <-errCh:
+			runErr = err
+			cancel()
+			wg.Wait()
+			return runErr
+		}
+	}
+}
+
+// --- IPC Client Commands ---
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	asJSON := fs.Bool("json", false, "output status as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := ipc.NewClient(*sock).Status(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(st)
+	}
+
+	fmt.Printf("Power profile    : %s\n", st.PowerProfile)
+	fmt.Printf("Compositor stack : %s (boosted=%v, maxRT=%d, compPrio=%d, xwayPrio=%d, tids=%d)\n",
+		st.CompositorStack,
+		st.Compositor.Boosted,
+		st.Compositor.CurrentMaxRT,
+		st.Compositor.CompositorPrio,
+		st.Compositor.XWaylandPrio,
+		st.Compositor.BoostedTIDCount,
+	)
+	fmt.Printf("Active tags      : %s\n", formatListOrNone(st.ActiveTags))
+	fmt.Printf("Resync count     : %d\n", st.ResyncCount)
+	fmt.Printf("Managed procs    : %d\n", len(st.Managed))
+	for _, w := range st.Managed {
+		fmt.Printf("  PID %-6d %-16s profile=%-12s -> %s (threads=%d updated=%d protected=%d)\n",
+			w.PID,
+			w.Identity.Comm,
+			w.Contract.ProfileName,
+			w.Contract.Policy().String(),
+			w.LastResult.TotalThreads,
+			w.LastResult.UpdatedThreads,
+			w.LastResult.SkippedProtected,
+		)
+	}
+	return nil
+}
+
+func runInspect(args []string) error {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	pidFlag := fs.Int("pid", 0, "PID to inspect")
+	asJSON := fs.Bool("json", false, "output inspection result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	pid := *pidFlag
+	if pid == 0 && fs.NArg() > 0 {
+		parsed, err := strconv.Atoi(fs.Arg(0))
+		if err != nil {
+			return fmt.Errorf("invalid pid %q: %w", fs.Arg(0), err)
+		}
+		pid = parsed
+	}
+	if pid <= 0 {
+		return errors.New("inspect requires a positive --pid <PID> (or positional <PID>)")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := ipc.NewClient(*sock).Inspect(ctx, pid)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+
+	fmt.Printf("PID      : %d\n", res.PID)
+	fmt.Printf("Comm     : %s\n", res.Identity.Comm)
+	fmt.Printf("Exe      : %s\n", res.Identity.Exe)
+	fmt.Printf("Cmdline  : %s\n", res.Identity.Cmdline)
+	fmt.Printf("Matched  : %v\n", res.Matched)
+	if !res.Matched {
+		return nil
+	}
+	fmt.Printf("Profile  : %s (managed=%v)\n", res.ProfileName, res.Managed)
+	if res.Contract != nil {
+		fmt.Printf("Contract : %s (comp_boost=%v, mode=%s)\n",
+			res.Contract.Policy().String(),
+			res.Contract.CompositorBoost,
+			res.Contract.WorkerMode,
+		)
+		for _, step := range res.Contract.Trace {
+			if step.Reason != "" {
+				fmt.Printf("  [%s] %s (%s)\n", step.Stage, step.Summary, step.Reason)
+			} else {
+				fmt.Printf("  [%s] %s\n", step.Stage, step.Summary)
+			}
+		}
+	}
+	return nil
+}
+
+func runReload(args []string) error {
+	fs := flag.NewFlagSet("reload", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	cfgPath := fs.String("config", "", "optional path to config.hjson (uses daemon's current path if empty)")
+	asJSON := fs.Bool("json", false, "output reload result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := ipc.NewClient(*sock).Reload(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	fmt.Printf("Reloaded %s (%d profiles active)\n", res.ConfigPath, res.ProfilesLoaded)
+	return nil
+}
+
+func runOverride(args []string) error {
+	fs := flag.NewFlagSet("override", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	target := fs.String("target", "", "profile name or pid:<N> (or numeric PID)")
+	pidFlag := fs.Int("pid", 0, "shorthand for --target pid:<N>")
+	schedStr := fs.String("scheduler", "", "scheduler policy (OTHER, FIFO, RR, BATCH, IDLE)")
+	prio := fs.Int("priority", 0, "RT priority [1..99] for FIFO/RR")
+	niceStr := fs.String("nice", "", "nice value [-20..19] for OTHER/BATCH")
+	affinityStr := fs.String("affinity", "", "semantic affinity role (all, p_cores_all, p_cores_phys, e_cores)")
+	clearFlag := fs.Bool("clear", false, "clear manual override for target")
+	asJSON := fs.Bool("json", false, "output override result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedTarget := strings.TrimSpace(*target)
+	if *pidFlag > 0 {
+		resolvedTarget = "pid:" + strconv.Itoa(*pidFlag)
+	} else if resolvedTarget != "" {
+		if n, err := strconv.Atoi(resolvedTarget); err == nil && n > 0 {
+			resolvedTarget = "pid:" + strconv.Itoa(n)
+		}
+	}
+	if resolvedTarget == "" {
+		return errors.New("override requires --target <profile|pid:N> or --pid <N>")
+	}
+
+	var pol *config.Policy
+	if !*clearFlag {
+		p := config.Policy{}
+		if strings.TrimSpace(*schedStr) != "" {
+			norm, err := config.NormalizeScheduler(*schedStr)
+			if err != nil {
+				return err
+			}
+			p.Scheduler = norm
+		}
+		if *prio != 0 {
+			if !p.Scheduler.IsRT() {
+				return errors.New("--priority requires --scheduler FIFO or RR")
+			}
+			if *prio < 1 || *prio > 99 {
+				return fmt.Errorf("--priority must be in [1..99], got %d", *prio)
+			}
+			p.Priority = *prio
+		}
+		if strings.TrimSpace(*niceStr) != "" {
+			n, err := strconv.Atoi(strings.TrimSpace(*niceStr))
+			if err != nil || n < -20 || n > 19 {
+				return fmt.Errorf("invalid --nice %q (must be in [-20..19])", *niceStr)
+			}
+			p.Nice = &n
+		}
+		if strings.TrimSpace(*affinityStr) != "" {
+			role := topology.Role(strings.TrimSpace(*affinityStr))
+			if !topology.IsValidRole(role) {
+				return fmt.Errorf("invalid --affinity role %q", *affinityStr)
+			}
+			p.Affinity = role
+		}
+		if p.Scheduler == "" && p.Nice == nil && p.Affinity == "" {
+			return errors.New("specify at least one of --scheduler, --nice, --affinity, or --clear")
+		}
+		pol = &p
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := ipc.NewClient(*sock).Override(ctx, resolvedTarget, pol, *clearFlag)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	if res.Cleared {
+		fmt.Printf("Cleared manual override for %s\n", res.Target)
+	} else {
+		fmt.Printf("Applied manual override for %s: %s\n", res.Target, res.Policy.String())
+	}
+	return nil
+}
+
+func newLogger(levelStr string) *slog.Logger {
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func formatListOrNone(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
 }

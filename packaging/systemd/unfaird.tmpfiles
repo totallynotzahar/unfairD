@@ -1,0 +1,3 @@
+d /run/unfaird 0750 unfaird unfaird -
+d /etc/unfaird 0755 root root -
+d /etc/unfaird/profiles.d 0755 root root -

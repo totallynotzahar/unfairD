@@ -1,0 +1,98 @@
+# unfairD
+
+**unfairD** is a lightweight, hardware-agnostic, event-driven Linux CPU priority and core-affinity daemon written in pure Go (`CGO_ENABLED=0`) with safe Real-Time (`SCHED_FIFO` / `SCHED_RR`) support and seamless **Live Hot-Swap** (`balanced ↔ performance`).
+
+## Key Principles
+
+* **Hardware-Agnostic Topology:** Discovers P-cores, E-cores, SMT pairs, and L3 domains dynamically from `/sys` (`intel_pmu` → `cpu_capacity` → `smt_asymmetry` / `max_freq` → `homogeneous`) using semantic roles (`all`, `p_cores_all`, `p_cores_phys`, `e_cores`). No hardcoded CPU IDs or vendor/laptop-specific hooks.
+* **Consumer > Producer (Compositor State Machine):** Before any workload enters RT, `unfaird` synchronously boosts the active desktop compositor stack (`kwin_wayland` native `SCHED_RR` threads + `Xwayland`, or `Xorg` + `kwin_x11`) strictly above `max(RT)` (clamped below IRQ `FIFO 50`). When RT workloads exit or the daemon stops, all RT workloads revert to `SCHED_OTHER` + `affinity: all` **strictly before** compositor threads are restored from their pre-boost per-TID snapshots.
+* **Safe Real-Time Guarantees:**
+  * Always sets `SCHED_RESET_ON_FORK` when applying `SCHED_FIFO` / `SCHED_RR`.
+  * Strict per-TID syscalls (`sched_setscheduler`, `setpriority`, `sched_setaffinity`) with Strict Delta-Check.
+  * Strict RT revert sequence per TID: `sched_setscheduler(tid, SCHED_OTHER, 0)` (clearing `SCHED_RESET_ON_FORK`) → `setpriority(PRIO_PROCESS, tid, nice)` → `sched_setaffinity`.
+  * Worker `protected_threads` (`SCHED_BATCH`, `FIFO 83`, `RR 2`) protects audio/kernel-adjacent threads without interfering with the compositor state machine.
+  * Hardcoded self-exclusion prevents `unfaird` from ever altering its own PID/threads.
+* **Event-Driven Engine:** Subscribes to Linux Netlink `CN_IDX_PROC` (`EXEC`/`FORK`/`EXIT` with `ENOBUFS` full `/proc` resync) and `power-profiles-daemon` over D-Bus (`org.freedesktop.UPower.PowerProfiles` with `net.hadess.PowerProfiles` fallback).
+
+## Build & Verification
+
+```bash
+# Run go vet, race detector tests, pure-Go (CGO_ENABLED=0) tests, and static build
+make verify
+
+# Run read-only smoke checks against live /sys and /proc (no OS mutations)
+make smoke
+```
+
+## CLI Usage
+
+### Standalone Commands (no running daemon required)
+
+```bash
+# Inspect discovered CPU topology and semantic core masks
+./bin/unfaird topology
+
+# Preview matched processes, resolved policies, and decision traces without touching any PID
+./bin/unfaird dry-run --config ./configs/config.hjson
+./bin/unfaird dry-run --config ./configs/config.hjson --power-profile performance
+
+# Print version
+./bin/unfaird version
+```
+
+### Daemon & IPC Control Commands
+
+```bash
+# Run daemon (typically managed by systemd)
+unfaird daemon --config /etc/unfaird/config.hjson
+
+# Query live status, compositor boost state, active tags, and managed workers
+unfaird status
+
+# Inspect a specific PID (match status, resolved contract, and reason trace)
+unfaird inspect --pid 1234
+
+# Reload HJSON configuration live (or send SIGHUP / systemctl reload unfaird)
+unfaird reload
+
+# Apply or clear a temporary manual override
+unfaird override --target osu --scheduler OTHER --nice -10 --affinity all
+unfaird override --target osu --clear
+```
+
+All inspection/status commands support `--json` for scripting.
+
+## Configuration (HJSON)
+
+* Global settings, compositor ladder, `protected_threads`, and `global_caps`: [configs/config.hjson](configs/config.hjson)
+* Modular per-application profiles: [configs/profiles.d/](configs/profiles.d/)
+  * `osu.hjson` — `OTHER -20` + `all` base; `FIFO 1` + `p_cores_phys` + `compositor_boost` in `performance`
+  * `sunshine.hjson` — `OTHER -20` + `all` base; `FIFO 2` + `all` + `compositor_boost` in `performance`
+  * `minecraft.hjson` — `OTHER -15` + `all` (no RT, no pinning)
+  * `vpn.hjson` — `oneshot`, `OTHER -15` + `all`, capped to `OTHER -10` while `game` or `streaming` tags are active
+  * `moonlight.hjson` — `OTHER -15` + `all`
+
+Policy resolution follows a deterministic 3-layer pipeline: `Base → Context Overrides (ordered by specificity) → Global Caps` (caps never elevate weaker policies; the strictest cap wins). Fields inside `match` evaluate with logical **AND**.
+
+## Systemd Installation
+
+```bash
+sudo install -Dm755 ./bin/unfaird /usr/bin/unfaird
+sudo install -Dm644 ./packaging/systemd/unfaird.sysusers /usr/lib/sysusers.d/unfaird.conf
+sudo install -Dm644 ./packaging/systemd/unfaird.tmpfiles /usr/lib/tmpfiles.d/unfaird.conf
+sudo install -Dm644 ./packaging/systemd/unfaird.service /etc/systemd/system/unfaird.service
+
+sudo systemd-sysusers
+sudo systemd-tmpfiles --create
+
+sudo install -Dm644 ./configs/config.hjson /etc/unfaird/config.hjson
+sudo install -Dm644 ./configs/profiles.d/*.hjson -t /etc/unfaird/profiles.d/
+
+# Allow your user to run `unfaird status/inspect/reload/override` without sudo
+sudo usermod -aG unfaird "$USER"
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now unfaird.service
+```
+
+> **Note on `ananicy-cpp`:** If `ananicy-cpp` is active on your system, stop it or exclude overlapping processes (`sing-box`, `osu!`, `sunshine`, `java`, `moonlight`) before enabling `unfaird` so both daemons do not fight over thread priorities.
