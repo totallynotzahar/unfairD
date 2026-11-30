@@ -30,10 +30,14 @@
   }
 
   # Native threads skipped by regular application workers (never applied to compositor/manager).
+  # Uses lower-bound min_priority so native high-priority RT audio/engine threads (PipeWire FF 83/88,
+  # osu! Audio RR 2, rtkit fallback RR 20) are never demoted down to a worker's RT priority (FF 1/2),
+  # while low-priority managed RT workloads (osu! FF 1, Sunshine FF 2) remain below FIFO 50 and
+  # still promote/revert cleanly. Exact `priority` is also supported for custom rules.
   protected_threads: [
     { scheduler: "BATCH" }
-    { scheduler: "FIFO", priority: 83 }
-    { scheduler: "RR", priority: 2 }
+    { scheduler: "FIFO", min_priority: 50 }
+    { scheduler: "RR", min_priority: 2 }
   ]
 
   # Global safety caps evaluated after Base and Context Overrides.

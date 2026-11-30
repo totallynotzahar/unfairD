@@ -20,6 +20,11 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	if got := cfg.RTTimeLimitUS(); got != config.DefaultRTTimeLimitUS {
 		t.Fatalf("sample config rt_time_limit = %d us, want %d us (10s)", got, config.DefaultRTTimeLimitUS)
 	}
+	if len(cfg.ProtectedThreads) != 3 ||
+		cfg.ProtectedThreads[1].Scheduler != config.SchedFIFO || cfg.ProtectedThreads[1].MinPriority == nil || *cfg.ProtectedThreads[1].MinPriority != 50 ||
+		cfg.ProtectedThreads[2].Scheduler != config.SchedRR || cfg.ProtectedThreads[2].MinPriority == nil || *cfg.ProtectedThreads[2].MinPriority != 2 {
+		t.Fatalf("sample config protected_threads = %+v, want BATCH + FIFO min_priority=50 + RR min_priority=2", cfg.ProtectedThreads)
+	}
 
 	findProf := func(proc config.ProcessIdentity) *config.Profile {
 		t.Helper()
@@ -44,7 +49,10 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		ActiveTags:      map[string]struct{}{"game": {}, "streaming": {}},
 	}
 
-	// osu!: balanced -> OTHER -20 all; performance -> FIFO 1 p_cores_phys comp_boost=true
+	// osu!: rt_delay_ms=5000; balanced -> OTHER -20 all; performance -> FIFO 1 p_cores_phys comp_boost=true
+	if osu.RTDelayMS != 5000 {
+		t.Fatalf("osu rt_delay_ms = %d, want 5000", osu.RTDelayMS)
+	}
 	c := config.Resolve(cfg, osu, balanced)
 	if c.Scheduler != config.SchedOther || c.Nice != -20 || c.Affinity != topology.RoleAll || c.CompositorBoost {
 		t.Fatalf("osu balanced = %+v", c)

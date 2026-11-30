@@ -414,3 +414,76 @@ func TestRTTimeLimit_InfinityMode(t *testing.T) {
 		t.Fatalf("rlimits[7100] = %+v, want RLIM_INFINITY (%+v)", ops.rlimits[7100], want)
 	}
 }
+
+func TestProtectedThreadsMinPriorityProtectsRtkitRR20AndPipeWireWithoutBlockingFF1Revert(t *testing.T) {
+	proc := &mockProcReader{
+		threads: map[int][]procfs.ThreadStat{
+			8000: {
+				{PID: 8000, TID: 8001, Comm: "osu!", Scheduler: config.SchedOther, Nice: -20},
+				{PID: 8000, TID: 8002, Comm: "data-loop.0", Scheduler: config.SchedFIFO, RTPriority: 83},
+				{PID: 8000, TID: 8003, Comm: "pw-high", Scheduler: config.SchedFIFO, RTPriority: 88},
+				{PID: 8000, TID: 8004, Comm: "rtkit-fallback", Scheduler: config.SchedRR, RTPriority: 20},
+				{PID: 8000, TID: 8005, Comm: "Audio", Scheduler: config.SchedRR, RTPriority: 2},
+				{PID: 8000, TID: 8006, Comm: "osu!:disk$0", Scheduler: config.SchedBatch, Nice: 19},
+				{PID: 8000, TID: 8007, Comm: "sunshine-style", Scheduler: config.SchedFIFO, RTPriority: 2},
+			},
+		},
+	}
+
+	ops := newMockSyscalls()
+	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf.SetSelfPID(9999)
+
+	// Verify IsProtected decisions directly.
+	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 50}) {
+		t.Fatal("FIFO 50 should be protected by default min_priority=50")
+	}
+	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 83}) {
+		t.Fatal("FIFO 83 should be protected")
+	}
+	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 20}) {
+		t.Fatal("RR 20 (rtkit fallback) MUST be protected by default min_priority=2")
+	}
+	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 2}) {
+		t.Fatal("RR 2 (native Audio) MUST be protected")
+	}
+	if enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 1}) {
+		t.Fatal("FIFO 1 (managed osu!) MUST NOT be protected")
+	}
+	if enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 2}) {
+		t.Fatal("FIFO 2 (managed sunshine) MUST NOT be protected")
+	}
+	if enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 1}) {
+		t.Fatal("RR 1 MUST NOT be protected by min_priority=2")
+	}
+
+	// Promote process to FIFO 1: ONLY TID 8001 (OTHER) and 8007 (FIFO 2) may be touched;
+	// FF 83, FF 88, RR 20, RR 2, and BATCH MUST all be skipped.
+	res, err := enf.ApplyProcess(8000, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		CPUs:             []int{0, 2, 4, 6},
+		RespectProtected: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyProcess promote: %v", err)
+	}
+	if res.SkippedProtected != 5 || res.UpdatedThreads != 2 {
+		t.Fatalf("unexpected promote result: %+v (want skippedProtected=5 updated=2)", res)
+	}
+	for _, c := range ops.calls {
+		if c.TID >= 8002 && c.TID <= 8006 {
+			t.Fatalf("protected native thread TID %d was touched: %+v", c.TID, c)
+		}
+	}
+
+	// Compositor bypass: RR 20 MUST still be controllable when RespectProtected=false.
+	ops.calls = nil
+	changed, err := enf.ApplyThread(
+		procfs.ThreadStat{PID: 700, TID: 705, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 20},
+		ApplyTarget{Scheduler: config.SchedRR, Priority: 25, RespectProtected: false},
+	)
+	if err != nil || !changed || len(ops.calls) != 1 {
+		t.Fatalf("RespectProtected=false should bypass min_priority for compositor; changed=%v err=%v calls=%+v", changed, err, ops.calls)
+	}
+}

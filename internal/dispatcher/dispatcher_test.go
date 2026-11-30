@@ -52,6 +52,7 @@ type fakeSystem struct {
 	threads    map[int][]procfs.ThreadStat
 	affinities map[int][]int
 	rlimits    map[int]enforcer.Rlimit
+	ages       map[int]time.Duration
 	defaultCPU []int
 	log        []syscallRecord
 }
@@ -62,6 +63,7 @@ func newFakeSystem(allCPUs []int) *fakeSystem {
 		threads:    make(map[int][]procfs.ThreadStat),
 		affinities: make(map[int][]int),
 		rlimits:    make(map[int]enforcer.Rlimit),
+		ages:       make(map[int]time.Duration),
 		defaultCPU: slices.Clone(allCPUs),
 	}
 }
@@ -270,6 +272,25 @@ func (f *fakeSystem) setInitialRTTimeLimit(pid int, limit enforcer.Rlimit) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rlimits[pid] = limit
+}
+
+func (f *fakeSystem) setProcessAge(pid int, age time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ages[pid] = age
+}
+
+// procfs.AgeReader implementation.
+func (f *fakeSystem) ProcessAge(pid int) (time.Duration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, alive := f.procs[pid]; !alive {
+		return 0, os.ErrNotExist
+	}
+	if age, ok := f.ages[pid]; ok {
+		return age, nil
+	}
+	return 0, nil
 }
 
 type fakeProcSource struct {
@@ -859,5 +880,337 @@ func TestENOBUFS_ResyncDiscoversMissedProcess(t *testing.T) {
 	}
 	if idxComp < 0 || idxOsu < 0 || idxComp >= idxOsu {
 		t.Fatalf("ENOBUFS recovery violated boost-before-RT order (comp=%d, osu=%d): %v", idxComp, idxOsu, recs)
+	}
+}
+
+func loadWarmupTestConfig(t *testing.T, rtDelayMS int) *config.GlobalConfig {
+	t.Helper()
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles.d")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCfg := `{
+  profiles_dir: "./profiles.d"
+  compositor: {
+    enabled: true
+    scheduler: "RR"
+    step: 5
+    xwayland_step: 3
+    max_priority: 45
+  }
+  global_caps: [
+    {
+      when: { power_profile: ["balanced", "power-saver", "unknown"] }
+      cap: { scheduler: "OTHER", nice: -20 }
+      force_affinity: "all"
+      disable_compositor_boost: true
+      reason: "no RT outside performance"
+    }
+  ]
+}`
+	osuProf := fmt.Sprintf(`{
+  name: "osu"
+  priority_order: 10
+  tags: ["game", "rt_sensitive"]
+  worker_mode: "rolling"
+  debounce_ms: 20
+  resync_ms: 2000
+  rt_delay_ms: %d
+  match: { comm_regex: "^osu!$" }
+  base: {
+    scheduler: "OTHER"
+    nice: -20
+    affinity: "all"
+  }
+  overrides: [
+    {
+      when: { power_profile: ["performance"] }
+      policy: {
+        scheduler: "FIFO"
+        priority: 1
+        affinity: "p_cores_phys"
+        compositor_boost: true
+      }
+      reason: "performance RT mode"
+    }
+  ]
+}`, rtDelayMS)
+	vpnProf := `{
+  name: "vpn"
+  priority_order: 20
+  tags: ["vpn"]
+  worker_mode: "oneshot"
+  match: { comm_regex: "^sing-box$" }
+  base: { scheduler: "OTHER", nice: -15, affinity: "all" }
+  overrides: [
+    {
+      when: { active_tags_any: ["game"] }
+      cap: { scheduler: "OTHER", nice: -10 }
+      reason: "cap vpn while game active"
+    }
+  ]
+}`
+
+	cfgPath := filepath.Join(dir, "config.hjson")
+	if err := os.WriteFile(cfgPath, []byte(rootCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "osu.hjson"), []byte(osuProf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "vpn.hjson"), []byte(vpnProf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	return cfg
+}
+
+func TestRTWarmup_ExecHoldsInOtherThenPromotesStrictlyInOrder(t *testing.T) {
+	cfg := loadWarmupTestConfig(t, 120)
+	topo := testHybridTopology()
+	sys := newFakeSystem(topo.All)
+	seedWaylandCompositor(sys)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 600, Comm: "sing-box", Exe: "/usr/bin/sing-box"},
+		[]procfs.ThreadStat{
+			{PID: 600, TID: 600, Comm: "sing-box", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+
+	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf.SetSelfPID(99999)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("performance")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("New dispatcher: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- disp.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
+	<-disp.Ready()
+
+	// Fresh osu! EXEC directly in performance mode, with a 200ms rtkit limit and both
+	// PipeWire FF 83 and rtkit fallback RR 20 threads present.
+	sys.addProcess(
+		config.ProcessIdentity{PID: 500, Comm: "osu!", Exe: "/opt/osu/osu!"},
+		[]procfs.ThreadStat{
+			{PID: 500, TID: 500, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+			{PID: 500, TID: 501, Comm: "data-loop.0", Scheduler: config.SchedFIFO, RTPriority: 83, PolicyRaw: procfs.SchedFIFO},
+			{PID: 500, TID: 502, Comm: "rtkit-audio", Scheduler: config.SchedRR, RTPriority: 20, PolicyRaw: procfs.SchedRR},
+		},
+	)
+	sys.setInitialRTTimeLimit(500, enforcer.Rlimit{Cur: 200_000, Max: 200_000})
+	sys.clearLog()
+
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 500, TID: 500}
+
+	// Wait until the EXEC event is processed by the dispatcher loop.
+	var insp InspectResult
+	waitUntil(t, 2*time.Second, "osu! registered in rt_warmup after EXEC", func() bool {
+		var err error
+		insp, err = disp.Inspect(ctx, 500)
+		return err == nil && insp.Managed
+	})
+
+	// During warm-up:
+	// - osu! MUST be held in OTHER nice=-20 + affinity=all (NO SCHED_RESET_ON_FORK, NO FIFO)
+	// - compositor MUST NOT be boosted yet
+	// - sing-box MUST already receive game-tag cap (-10)
+	// - Inspect MUST expose [rt_warmup] trace
+	if insp.Contract == nil || !insp.Contract.IsRTWarmup() {
+		t.Fatalf("expected managed osu! with [rt_warmup] trace, got %+v", insp)
+	}
+	if insp.Contract.Scheduler != config.SchedOther || insp.Contract.Nice != -20 || insp.Contract.Affinity != topology.RoleAll {
+		t.Fatalf("unexpected warmup contract: %+v", insp.Contract)
+	}
+	if comp.Status().Boosted {
+		t.Fatal("compositor MUST NOT be boosted while osu! is still in rt_warmup")
+	}
+	stOsu, cpusOsu, _ := sys.threadState(500, 500)
+	if stOsu.Scheduler != config.SchedOther || stOsu.Nice != -20 || (stOsu.PolicyRaw&procfs.SchedResetOnFork) != 0 || !slices.Equal(cpusOsu, topo.All) {
+		t.Fatalf("osu! during warmup = %+v cpus=%v, want OTHER -20 without SCHED_RESET_ON_FORK on all", stOsu, cpusOsu)
+	}
+	stVPN, _, _ := sys.threadState(600, 600)
+	if stVPN.Nice != -10 {
+		t.Fatalf("sing-box during osu! warmup nice=%d, want -10 (game tag active immediately)", stVPN.Nice)
+	}
+
+	// After rt_delay_ms expires: automatic transition strictly EnsureBoost -> SetRTTimeLimit -> FIFO 1 + p_cores_phys.
+	sys.clearLog()
+	waitUntil(t, 2*time.Second, "osu! auto-promotes to FIFO 1 after rt_delay_ms warm-up", func() bool {
+		th, cpus, ok := sys.threadState(500, 500)
+		return ok && th.Scheduler == config.SchedFIFO && th.RTPriority == 1 && slices.Equal(cpus, topo.PCoresPhys) && comp.Status().Boosted
+	})
+
+	// Verify strict ordering: EnsureBoost (kwin TID 101 -> RR 6) < SetRTTimeLimit(500) < SetScheduler(500, FIFO|RESET_ON_FORK, 1).
+	recs := sys.records()
+	idxComp, idxRlimit, idxOsuRT := -1, -1, -1
+	for i, r := range recs {
+		if r.Op == "SetScheduler" && r.TID == 101 && r.Priority == 6 && idxComp < 0 {
+			idxComp = i
+		}
+		if r.Op == "SetRTTimeLimit" && r.PID == 500 && r.Limit.Cur == config.DefaultRTTimeLimitUS && idxRlimit < 0 {
+			idxRlimit = i
+		}
+		if r.Op == "SetScheduler" && r.TID == 500 && r.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) && r.Priority == 1 && idxOsuRT < 0 {
+			idxOsuRT = i
+		}
+		if (r.TID == 501 || r.TID == 502) && (r.Op == "SetScheduler" || r.Op == "SetPriority" || r.Op == "SetAffinity") {
+			t.Fatalf("protected audio thread TID %d was modified during RT promotion: %v", r.TID, r)
+		}
+	}
+	if idxComp < 0 || idxRlimit < 0 || idxOsuRT < 0 || !(idxComp < idxRlimit && idxRlimit < idxOsuRT) {
+		t.Fatalf("post-warmup RT entry violated strict order (comp=%d, rlimit=%d, osuRT=%d): %v", idxComp, idxRlimit, idxOsuRT, recs)
+	}
+
+	// Verify native FF 83 and rtkit RR 20 threads remained completely intact.
+	stPW, _, _ := sys.threadState(500, 501)
+	stRtkit, _, _ := sys.threadState(500, 502)
+	if stPW.Scheduler != config.SchedFIFO || stPW.RTPriority != 83 {
+		t.Fatalf("PipeWire FF 83 thread altered: %+v", stPW)
+	}
+	if stRtkit.Scheduler != config.SchedRR || stRtkit.RTPriority != 20 {
+		t.Fatalf("rtkit RR 20 thread altered: %+v", stRtkit)
+	}
+
+	// Inspect after promotion must no longer show rt_warmup.
+	inspAfter, err := disp.Inspect(ctx, 500)
+	if err != nil {
+		t.Fatalf("Inspect after warmup: %v", err)
+	}
+	if inspAfter.Contract == nil || inspAfter.Contract.IsRTWarmup() || inspAfter.Contract.Scheduler != config.SchedFIFO {
+		t.Fatalf("expected FIFO contract without rt_warmup after promotion, got %+v", inspAfter.Contract)
+	}
+}
+
+func TestRTWarmup_SwitchToBalancedDuringWarmupStaysNonRT(t *testing.T) {
+	cfg := loadWarmupTestConfig(t, 100)
+	topo := testHybridTopology()
+	sys := newFakeSystem(topo.All)
+	seedWaylandCompositor(sys)
+
+	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf.SetSelfPID(99999)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("performance")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("New dispatcher: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- disp.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
+	<-disp.Ready()
+
+	seedOsu(sys)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 500, TID: 500}
+
+	// Wait until EXEC is processed in rt_warmup, then switch to balanced before the 100ms warm-up expires.
+	waitUntil(t, 2*time.Second, "osu! enters rt_warmup", func() bool {
+		insp, err := disp.Inspect(ctx, 500)
+		return err == nil && insp.Managed && insp.Contract != nil && insp.Contract.IsRTWarmup()
+	})
+	powerSrc.Emit("balanced")
+
+	// Wait past the original 100ms warm-up window.
+	time.Sleep(180 * time.Millisecond)
+
+	st, err := disp.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status after balanced: %v", err)
+	}
+	if st.PowerProfile != "balanced" || st.Compositor.Boosted {
+		t.Fatalf("expected balanced without compositor boost, got %+v", st)
+	}
+	th, cpus, _ := sys.threadState(500, 500)
+	if th.Scheduler != config.SchedOther || th.Nice != -20 || !slices.Equal(cpus, topo.All) {
+		t.Fatalf("osu! must stay OTHER -20 on all when switched to balanced during warm-up, got %+v cpus=%v", th, cpus)
+	}
+}
+
+func TestRTWarmup_ColdStartSkipsDelayForAlreadyRunningOldProcess(t *testing.T) {
+	// Configure a long 60s rt_delay_ms so if warm-up were NOT skipped, the test would fail immediately.
+	cfg := loadWarmupTestConfig(t, 60_000)
+	topo := testHybridTopology()
+	sys := newFakeSystem(topo.All)
+	seedWaylandCompositor(sys)
+	seedOsu(sys)
+	// osu! has already been running for 120s (> 60s rt_delay_ms).
+	sys.setProcessAge(500, 120*time.Second)
+
+	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf.SetSelfPID(99999)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("performance")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("New dispatcher: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- disp.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
+	<-disp.Ready()
+
+	// Must already be promoted to FIFO 1 + p_cores_phys right after Ready() with zero delay!
+	th, cpus, ok := sys.threadState(500, 500)
+	if !ok || th.Scheduler != config.SchedFIFO || th.RTPriority != 1 || !slices.Equal(cpus, topo.PCoresPhys) {
+		t.Fatalf("old process on cold-start should skip rt_delay_ms immediately, got %+v cpus=%v", th, cpus)
+	}
+	if !comp.Status().Boosted {
+		t.Fatal("compositor should be boosted immediately for already-old RT process on cold start")
 	}
 }

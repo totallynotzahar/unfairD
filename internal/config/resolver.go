@@ -63,6 +63,16 @@ func (c Contract) EqualTarget(other Contract) bool {
 		c.CompositorBoost == other.CompositorBoost
 }
 
+// IsRTWarmup reports whether this contract is currently deferred by an rt_delay_ms warm-up window.
+func (c Contract) IsRTWarmup() bool {
+	for _, step := range c.Trace {
+		if step.Stage == "rt_warmup" {
+			return true
+		}
+	}
+	return false
+}
+
 // Matches evaluates all specified fields of Condition with logical AND.
 func (cond Condition) Matches(env EnvContext) bool {
 	if len(cond.PowerProfile) > 0 && !containsFold(cond.PowerProfile, env.PowerProfile) {

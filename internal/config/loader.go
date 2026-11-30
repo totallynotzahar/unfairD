@@ -109,10 +109,19 @@ func applyGlobalDefaultsAndValidate(cfg *GlobalConfig) error {
 				return fmt.Errorf("config: protected_threads[%d].scheduler: %w", i, err)
 			}
 			cfg.ProtectedThreads[i].Scheduler = norm
+			if cfg.ProtectedThreads[i].Priority != nil && cfg.ProtectedThreads[i].MinPriority != nil {
+				return fmt.Errorf("config: protected_threads[%d] cannot specify both priority and min_priority", i)
+			}
 			if cfg.ProtectedThreads[i].Priority != nil {
 				p := *cfg.ProtectedThreads[i].Priority
 				if !norm.IsRT() || p < 1 || p > 99 {
 					return fmt.Errorf("config: protected_threads[%d].priority=%d invalid for %s", i, p, norm)
+				}
+			}
+			if cfg.ProtectedThreads[i].MinPriority != nil {
+				mp := *cfg.ProtectedThreads[i].MinPriority
+				if !norm.IsRT() || mp < 1 || mp > 99 {
+					return fmt.Errorf("config: protected_threads[%d].min_priority=%d invalid for %s", i, mp, norm)
 				}
 			}
 			if cfg.ProtectedThreads[i].Nice != nil {
@@ -231,6 +240,9 @@ func validateProfile(p *Profile) error {
 		if p.DebounceMS < 0 || p.ResyncMS < 0 {
 			return fmt.Errorf("debounce_ms and resync_ms must be >= 0")
 		}
+	}
+	if p.RTDelayMS < 0 {
+		return fmt.Errorf("rt_delay_ms must be >= 0, got %d", p.RTDelayMS)
 	}
 
 	if err := compileMatchSpec(&p.Match); err != nil {

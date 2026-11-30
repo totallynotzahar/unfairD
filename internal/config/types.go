@@ -214,10 +214,12 @@ func (p Policy) String() string {
 
 // ProtectedThreadRule describes native threads skipped by regular workers.
 // NOTE: ProtectedThreadRule applies ONLY to regular workers, never to compositor/manager.
+// For RT schedulers (FIFO/RR), either exact Priority or lower-bound MinPriority may be set.
 type ProtectedThreadRule struct {
-	Scheduler Scheduler `json:"scheduler"`
-	Priority  *int      `json:"priority,omitempty"`
-	Nice      *int      `json:"nice,omitempty"`
+	Scheduler   Scheduler `json:"scheduler"`
+	Priority    *int      `json:"priority,omitempty"`
+	MinPriority *int      `json:"min_priority,omitempty"`
+	Nice        *int      `json:"nice,omitempty"`
 }
 
 // CompositorConfig configures the compositor state machine.
@@ -288,6 +290,7 @@ type Profile struct {
 	WorkerMode    WorkerMode     `json:"worker_mode,omitempty"`
 	DebounceMS    int            `json:"debounce_ms,omitempty"`
 	ResyncMS      int            `json:"resync_ms,omitempty"`
+	RTDelayMS     int            `json:"rt_delay_ms,omitempty"`
 	Match         MatchSpec      `json:"match"`
 	Base          Policy         `json:"base"`
 	Overrides     []OverrideRule `json:"overrides,omitempty"`
@@ -323,13 +326,19 @@ func (c *GlobalConfig) RTTimeLimitUS() uint64 {
 	return c.RTTimeLimit.Microseconds
 }
 
-// DefaultProtectedThreads returns the standard native-thread protection whitelist.
+// DefaultProtectedThreads returns the standard native-thread protection whitelist:
+//   - SCHED_BATCH (shader compilers, disk I/O workers)
+//   - SCHED_FIFO >= 50 (PipeWire data-loop FF 83/88, JACK, high-prio audio/IRQ)
+//   - SCHED_RR >= 2 (native audio/engine threads like osu! Audio RR 2 and rtkit RR 20)
+//
+// Low-priority managed RT workloads (e.g. osu! FF 1, Sunshine FF 2) remain below FIFO 50
+// so workers can promote and revert them cleanly, while compositor/manager bypasses this list.
 func DefaultProtectedThreads() []ProtectedThreadRule {
-	p83 := 83
-	p2 := 2
+	minFIFO := 50
+	minRR := 2
 	return []ProtectedThreadRule{
 		{Scheduler: SchedBatch},
-		{Scheduler: SchedFIFO, Priority: &p83},
-		{Scheduler: SchedRR, Priority: &p2},
+		{Scheduler: SchedFIFO, MinPriority: &minFIFO},
+		{Scheduler: SchedRR, MinPriority: &minRR},
 	}
 }

@@ -8,10 +8,11 @@
 * **Consumer > Producer (Compositor State Machine):** Before any workload enters RT, `unfaird` synchronously boosts the active desktop compositor stack (`kwin_wayland` native `SCHED_RR` threads + `Xwayland`, or `Xorg` + `kwin_x11`) strictly above `max(RT)` (clamped below IRQ `FIFO 50`). When RT workloads exit or the daemon stops, all RT workloads revert to `SCHED_OTHER` + `affinity: all` **strictly before** compositor threads are restored from their pre-boost per-TID snapshots.
 * **Safe Real-Time Guarantees:**
   * Always sets `SCHED_RESET_ON_FORK` when applying `SCHED_FIFO` / `SCHED_RR`.
+  * **Cold-start RT warm-up (`rt_delay_ms`):** On a fresh `EXEC` of an RT-eligible profile (e.g. `osu.hjson` uses `rt_delay_ms: 5000`), `unfaird` holds the process in its non-RT `base` policy (`OTHER -20`, `affinity: all`, `compositor_boost: false`) **without** `SCHED_RESET_ON_FORK` so PipeWire/BASS can claim native `FIFO 83` / `RR 2` audio threads without hitting Linux kernel `EPERM` and falling back to `rtkit` (`RR 20`). Already-running processes older than `rt_delay_ms` (measured via `/proc/<pid>/stat` + `/proc/uptime`) skip the delay immediately on daemon restart or reload.
   * Automatic `RLIMIT_RTTIME` guard (`prlimit64` with `CAP_SYS_RESOURCE`, default `rt_time_limit: "10s"`, supports `0`/`"infinity"`): raises the per-process RT timeout strictly **before** RT promotion so `rtkit-daemon`/PipeWire's 200ms limit does not trigger kernel `SIGKILL` (exit 137), re-checks on rolling resyncs if `rtkit` lowers it again, and restores the original snapshot strictly **after** all threads return to `SCHED_OTHER`.
   * Strict per-TID syscalls (`sched_setscheduler`, `setpriority`, `sched_setaffinity`) with Strict Delta-Check.
   * Strict RT revert sequence per TID: `sched_setscheduler(tid, SCHED_OTHER, 0)` (clearing `SCHED_RESET_ON_FORK`) → `setpriority(PRIO_PROCESS, tid, nice)` → `sched_setaffinity`.
-  * Worker `protected_threads` (`SCHED_BATCH`, `FIFO 83`, `RR 2`) protects audio/kernel-adjacent threads without interfering with the compositor state machine.
+  * Worker `protected_threads` supports both lower-bound `min_priority` and exact `priority` (defaults: `SCHED_BATCH`, `FIFO >= 50`, `RR >= 2`) so native audio/engine threads (`PipeWire FF 83/88`, `Audio RR 2`, `rtkit RR 20`) are never demoted to a worker's RT priority (`FF 1/2`), while never interfering with the compositor state machine.
   * Hardcoded self-exclusion prevents `unfaird` from ever altering its own PID/threads.
 * **Event-Driven Engine:** Subscribes to Linux Netlink `CN_IDX_PROC` (`EXEC`/`FORK`/`EXIT` with `ENOBUFS` full `/proc` resync) and `power-profiles-daemon` over D-Bus (`org.freedesktop.UPower.PowerProfiles` with `net.hadess.PowerProfiles` fallback).
 
@@ -67,7 +68,7 @@ All inspection/status commands support `--json` for scripting.
 
 * Global settings, compositor ladder, `protected_threads`, and `global_caps`: [configs/config.hjson](configs/config.hjson)
 * Modular per-application profiles: [configs/profiles.d/](configs/profiles.d/)
-  * `osu.hjson` — `OTHER -20` + `all` base; `FIFO 1` + `p_cores_phys` + `compositor_boost` in `performance`
+  * `osu.hjson` — `OTHER -20` + `all` base; `rt_delay_ms: 5000` warm-up on fresh `EXEC`, then `FIFO 1` + `p_cores_phys` + `compositor_boost` in `performance`
   * `sunshine.hjson` — `OTHER -20` + `all` base; `FIFO 2` + `all` + `compositor_boost` in `performance`
   * `minecraft.hjson` — `OTHER -15` + `all` (no RT, no pinning)
   * `vpn.hjson` — `oneshot`, `OTHER -15` + `all`, capped to `OTHER -10` while `game` or `streaming` tags are active

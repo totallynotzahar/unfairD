@@ -6,22 +6,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/totallynotzahar/unfairD/internal/config"
 )
 
-func buildStatLine(tid int, comm string, nice, rtPrio int, policy uint32) string {
+func buildStatLineWithStart(tid int, comm string, nice, rtPrio int, policy uint32, startTicks uint64) string {
 	// Fields 3..41 (39 fields total after "(comm)").
 	fields := make([]string, 39)
 	for i := range fields {
 		fields[i] = "0"
 	}
-	fields[0] = "S"                   // Field 3: state
-	fields[15] = fmt.Sprint(20 + nice) // Field 18: priority
-	fields[16] = fmt.Sprint(nice)      // Field 19: nice
-	fields[37] = fmt.Sprint(rtPrio)    // Field 40: rt_priority
-	fields[38] = fmt.Sprint(policy)    // Field 41: policy
+	fields[0] = "S"                     // Field 3: state
+	fields[15] = fmt.Sprint(20 + nice)  // Field 18: priority
+	fields[16] = fmt.Sprint(nice)       // Field 19: nice
+	fields[19] = fmt.Sprint(startTicks) // Field 22: starttime
+	fields[37] = fmt.Sprint(rtPrio)     // Field 40: rt_priority
+	fields[38] = fmt.Sprint(policy)     // Field 41: policy
 	return fmt.Sprintf("%d (%s) %s\n", tid, comm, strings.Join(fields, " "))
+}
+
+func buildStatLine(tid int, comm string, nice, rtPrio int, policy uint32) string {
+	return buildStatLineWithStart(tid, comm, nice, rtPrio, policy, 0)
 }
 
 func TestParseStatLineHandlesSpacesAndNestedParens(t *testing.T) {
@@ -147,5 +153,37 @@ func TestLiveSelfStat(t *testing.T) {
 	}
 	if st.TID != pid || st.Scheduler == "" {
 		t.Fatalf("unexpected self ThreadStat: %+v", st)
+	}
+	age, err := r.ProcessAge(pid)
+	if err != nil {
+		t.Fatalf("ProcessAge(self): %v", err)
+	}
+	if age < 0 || age > 24*time.Hour {
+		t.Fatalf("unexpected self ProcessAge: %v", age)
+	}
+}
+
+func TestProcessAgeFromMockProcTree(t *testing.T) {
+	root := t.TempDir()
+	pidDir := filepath.Join(root, "777")
+	if err := os.MkdirAll(pidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// System uptime = 1000.50s; process started at tick 98500 (985.00s at 100 Hz) -> age = 15.5s.
+	if err := os.WriteFile(filepath.Join(root, "uptime"), []byte("1000.50 4000.00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(buildStatLineWithStart(777, "osu!", -20, 0, SchedNormal, 98500)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewLinuxReaderAt(root)
+	age, err := r.ProcessAge(777)
+	if err != nil {
+		t.Fatalf("ProcessAge: %v", err)
+	}
+	want := 15500 * time.Millisecond
+	if age < want-5*time.Millisecond || age > want+5*time.Millisecond {
+		t.Fatalf("ProcessAge = %v, want ~%v", age, want)
 	}
 }

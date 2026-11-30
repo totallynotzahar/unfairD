@@ -425,11 +425,16 @@ func runStatus(args []string) error {
 	fmt.Printf("Resync count     : %d\n", st.ResyncCount)
 	fmt.Printf("Managed procs    : %d\n", len(st.Managed))
 	for _, w := range st.Managed {
-		fmt.Printf("  PID %-6d %-16s profile=%-12s -> %s (threads=%d updated=%d protected=%d)\n",
+		warmupTag := ""
+		if w.Contract.IsRTWarmup() {
+			warmupTag = " [rt_warmup]"
+		}
+		fmt.Printf("  PID %-6d %-16s profile=%-12s -> %s%s (threads=%d updated=%d protected=%d)\n",
 			w.PID,
 			w.Identity.Comm,
 			w.Contract.ProfileName,
 			w.Contract.Policy().String(),
+			warmupTag,
 			w.LastResult.TotalThreads,
 			w.LastResult.UpdatedThreads,
 			w.LastResult.SkippedProtected,

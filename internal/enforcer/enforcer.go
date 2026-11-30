@@ -115,6 +115,9 @@ func (e *Enforcer) IsProtected(st procfs.ThreadStat) bool {
 		if rule.Priority != nil && st.RTPriority != *rule.Priority {
 			continue
 		}
+		if rule.MinPriority != nil && st.RTPriority < *rule.MinPriority {
+			continue
+		}
 		if rule.Nice != nil && st.Nice != *rule.Nice {
 			continue
 		}

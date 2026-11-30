@@ -332,3 +332,92 @@ func TestRTTimeLimitParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedThreadsMinPriorityValidation(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "valid.hjson")
+	writeTestFile(t, validPath, `{
+	  protected_threads: [
+	    { scheduler: "BATCH" }
+	    { scheduler: "FIFO", min_priority: 50 }
+	    { scheduler: "RR", min_priority: 2 }
+	    { scheduler: "FIFO", priority: 83 }
+	  ]
+	}`)
+	cfg, err := Load(validPath)
+	if err != nil {
+		t.Fatalf("Load valid protected_threads: %v", err)
+	}
+	if len(cfg.ProtectedThreads) != 4 {
+		t.Fatalf("got %d rules, want 4", len(cfg.ProtectedThreads))
+	}
+	if cfg.ProtectedThreads[1].MinPriority == nil || *cfg.ProtectedThreads[1].MinPriority != 50 {
+		t.Fatalf("rule[1] = %+v, want FIFO min_priority=50", cfg.ProtectedThreads[1])
+	}
+	if cfg.ProtectedThreads[2].MinPriority == nil || *cfg.ProtectedThreads[2].MinPriority != 2 {
+		t.Fatalf("rule[2] = %+v, want RR min_priority=2", cfg.ProtectedThreads[2])
+	}
+	if cfg.ProtectedThreads[3].Priority == nil || *cfg.ProtectedThreads[3].Priority != 83 {
+		t.Fatalf("rule[3] = %+v, want exact FIFO priority=83", cfg.ProtectedThreads[3])
+	}
+
+	invalidCases := []struct {
+		name  string
+		hjson string
+	}{
+		{
+			name:  "both_priority_and_min_priority",
+			hjson: `{ protected_threads: [{ scheduler: "FIFO", priority: 83, min_priority: 50 }] }`,
+		},
+		{
+			name:  "min_priority_on_non_rt",
+			hjson: `{ protected_threads: [{ scheduler: "BATCH", min_priority: 2 }] }`,
+		},
+		{
+			name:  "min_priority_out_of_range_low",
+			hjson: `{ protected_threads: [{ scheduler: "RR", min_priority: 0 }] }`,
+		},
+		{
+			name:  "min_priority_out_of_range_high",
+			hjson: `{ protected_threads: [{ scheduler: "FIFO", min_priority: 100 }] }`,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".hjson")
+			writeTestFile(t, p, tc.hjson)
+			if _, err := Load(p); err == nil {
+				t.Fatalf("expected error for %s", tc.hjson)
+			}
+		})
+	}
+}
+
+func TestProfileRTDelayMSValidation(t *testing.T) {
+	dir := t.TempDir()
+	okPath := filepath.Join(dir, "ok.hjson")
+	writeTestFile(t, okPath, `{
+	  name: "osu"
+	  rt_delay_ms: 5000
+	  match: { comm_regex: "^osu!$" }
+	  base: { scheduler: "OTHER", nice: -20 }
+	}`)
+	prof, err := LoadProfileFile(okPath)
+	if err != nil {
+		t.Fatalf("LoadProfileFile valid rt_delay_ms: %v", err)
+	}
+	if prof.RTDelayMS != 5000 {
+		t.Fatalf("RTDelayMS = %d, want 5000", prof.RTDelayMS)
+	}
+
+	badPath := filepath.Join(dir, "bad.hjson")
+	writeTestFile(t, badPath, `{
+	  name: "osu"
+	  rt_delay_ms: -100
+	  match: { comm_regex: "^osu!$" }
+	  base: { scheduler: "OTHER", nice: -20 }
+	}`)
+	if _, err := LoadProfileFile(badPath); err == nil {
+		t.Fatal("expected error for negative rt_delay_ms")
+	}
+}

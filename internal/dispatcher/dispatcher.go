@@ -77,11 +77,18 @@ type DryRunReport struct {
 }
 
 type managedProc struct {
-	identity config.ProcessIdentity
-	profile  *config.Profile
-	worker   *worker.Worker
-	current  config.Contract
-	applied  bool
+	identity  config.ProcessIdentity
+	profile   *config.Profile
+	worker    *worker.Worker
+	current   config.Contract
+	applied   bool
+	rtReadyAt time.Time
+	warmupGen uint64
+}
+
+type warmupTick struct {
+	pid int
+	gen uint64
 }
 
 type controlReq struct {
@@ -109,6 +116,11 @@ type Dispatcher struct {
 	toRemove        map[int]*managedProc
 	manualOverrides map[string]*config.Policy // keyed by profile name or "pid:<pid>"
 	resyncCount     int64
+
+	warmupCh      chan warmupTick
+	warmupTimers  map[int]*time.Timer
+	nextWarmupGen uint64
+	nowFn         func() time.Time
 
 	cmdCh   chan controlReq
 	readyCh chan struct{}
@@ -159,6 +171,9 @@ func New(opts Options) (*Dispatcher, error) {
 		managed:         make(map[int]*managedProc),
 		toRemove:        make(map[int]*managedProc),
 		manualOverrides: make(map[string]*config.Policy),
+		warmupCh:        make(chan warmupTick, 256),
+		warmupTimers:    make(map[int]*time.Timer),
+		nowFn:           time.Now,
 		cmdCh:           make(chan controlReq),
 		readyCh:         make(chan struct{}),
 		doneCh:          make(chan struct{}),
@@ -231,6 +246,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 				d.powerProfile = prof
 				d.reconcile(ctx)
 			}
+
+		case tick := <-d.warmupCh:
+			d.handleWarmupTick(ctx, tick)
 
 		case req := <-d.cmdCh:
 			req.resp <- req.fn(ctx)
@@ -436,6 +454,7 @@ func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) 
 		if !ok {
 			return
 		}
+		d.cancelWarmupTimer(ev.PID)
 		if mp.worker != nil {
 			mp.worker.Stop()
 		}
@@ -471,6 +490,7 @@ func (d *Dispatcher) inspectAndMatchExec(ctx context.Context, pid int) {
 	prof := d.cfg.MatchProcessWithSelfPID(id, d.selfPID)
 	if prof == nil {
 		if old, exists := d.managed[pid]; exists {
+			d.cancelWarmupTimer(pid)
 			delete(d.managed, pid)
 			d.toRemove[pid] = old
 			d.reconcile(ctx)
@@ -481,11 +501,14 @@ func (d *Dispatcher) inspectAndMatchExec(ctx context.Context, pid int) {
 	if existing, exists := d.managed[pid]; exists {
 		existing.identity = id
 		existing.profile = prof
+		d.setWarmupDeadline(pid, existing, d.computeRTReadyAt(pid, prof, true))
 	} else {
-		d.managed[pid] = &managedProc{
+		mp := &managedProc{
 			identity: id,
 			profile:  prof,
 		}
+		d.setWarmupDeadline(pid, mp, d.computeRTReadyAt(pid, prof, true))
+		d.managed[pid] = mp
 	}
 	d.reconcile(ctx)
 }
@@ -508,6 +531,7 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 	// 1. Clean up workers whose PIDs vanished while events were missed.
 	for pid, mp := range d.managed {
 		if _, ok := alive[pid]; !ok {
+			d.cancelWarmupTimer(pid)
 			if mp.worker != nil {
 				mp.worker.Stop()
 			}
@@ -521,6 +545,7 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 		prof := d.cfg.MatchProcessWithSelfPID(p, d.selfPID)
 		if prof == nil {
 			if old, exists := d.managed[p.PID]; exists {
+				d.cancelWarmupTimer(p.PID)
 				delete(d.managed, p.PID)
 				d.toRemove[p.PID] = old
 			}
@@ -529,11 +554,24 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 		if existing, exists := d.managed[p.PID]; exists {
 			existing.identity = p
 			existing.profile = prof
+			if prof.RTDelayMS <= 0 {
+				d.clearWarmup(p.PID, existing)
+			} else if !existing.rtReadyAt.IsZero() {
+				// If a config reload shortened rt_delay_ms, clamp the deadline earlier.
+				newReady := d.computeRTReadyAt(p.PID, prof, false)
+				if newReady.IsZero() {
+					d.clearWarmup(p.PID, existing)
+				} else if newReady.Before(existing.rtReadyAt) {
+					d.setWarmupDeadline(p.PID, existing, newReady)
+				}
+			}
 		} else {
-			d.managed[p.PID] = &managedProc{
+			mp := &managedProc{
 				identity: p,
 				profile:  prof,
 			}
+			d.setWarmupDeadline(p.PID, mp, d.computeRTReadyAt(p.PID, prof, false))
+			d.managed[p.PID] = mp
 		}
 	}
 
@@ -555,6 +593,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 
 	desired := make(map[int]config.Contract, len(pids))
 	desiredMaxRT := 0
+	now := d.now()
 
 	for _, pid := range pids {
 		mp := d.managed[pid]
@@ -565,6 +604,24 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 			ManualOverride:  d.manualOverrideFor(pid, mp.profile.Name),
 		}
 		c := config.Resolve(d.cfg, mp.profile, env)
+
+		if c.Scheduler.IsRT() && env.ManualOverride == nil && !mp.rtReadyAt.IsZero() {
+			if remaining := mp.rtReadyAt.Sub(now); remaining > 0 {
+				c = clampContractForRTWarmup(c, mp.profile, remaining)
+				d.ensureWarmupTimer(pid, mp, remaining)
+			} else {
+				d.clearWarmup(pid, mp)
+			}
+		} else if !mp.rtReadyAt.IsZero() {
+			if !now.Before(mp.rtReadyAt) {
+				d.clearWarmup(pid, mp)
+			} else {
+				// Not currently targeting RT (e.g. balanced mode or manual override):
+				// cancel timer until needed, but retain rtReadyAt in case power switches to performance.
+				d.cancelWarmupTimer(pid)
+			}
+		}
+
 		desired[pid] = c
 		if c.Scheduler.IsRT() && c.CompositorBoost && c.Priority > desiredMaxRT {
 			desiredMaxRT = c.Priority
@@ -665,6 +722,12 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 func (d *Dispatcher) gracefulShutdown() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
 	defer cancel()
+
+	// Cancel all pending RT warm-up timers first so none can fire during shutdown.
+	for pid, t := range d.warmupTimers {
+		t.Stop()
+		delete(d.warmupTimers, pid)
+	}
 
 	pids := d.sortedManagedPIDs()
 
@@ -813,6 +876,111 @@ func safeRevertContract(profileName string) config.Contract {
 		Affinity:    topology.RoleAll,
 		WorkerMode:  config.WorkerOneshot,
 	}
+}
+
+func (d *Dispatcher) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *Dispatcher) cancelWarmupTimer(pid int) {
+	if t, ok := d.warmupTimers[pid]; ok {
+		t.Stop()
+		delete(d.warmupTimers, pid)
+	}
+}
+
+func (d *Dispatcher) setWarmupDeadline(pid int, mp *managedProc, readyAt time.Time) {
+	d.cancelWarmupTimer(pid)
+	d.nextWarmupGen++
+	mp.warmupGen = d.nextWarmupGen
+	mp.rtReadyAt = readyAt
+}
+
+func (d *Dispatcher) clearWarmup(pid int, mp *managedProc) {
+	d.cancelWarmupTimer(pid)
+	mp.rtReadyAt = time.Time{}
+}
+
+func (d *Dispatcher) ensureWarmupTimer(pid int, mp *managedProc, wait time.Duration) {
+	if _, exists := d.warmupTimers[pid]; exists {
+		return
+	}
+	gen := mp.warmupGen
+	d.warmupTimers[pid] = time.AfterFunc(wait, func() {
+		select {
+		case d.warmupCh <- warmupTick{pid: pid, gen: gen}:
+		case <-d.doneCh:
+		}
+	})
+}
+
+func (d *Dispatcher) computeRTReadyAt(pid int, prof *config.Profile, fromExec bool) time.Time {
+	if prof == nil || prof.RTDelayMS <= 0 {
+		return time.Time{}
+	}
+	delay := time.Duration(prof.RTDelayMS) * time.Millisecond
+	now := d.now()
+	// On a live EXEC event, execve just replaced the process image and native audio/RT
+	// threads are initializing right now, so always apply the full warm-up window.
+	if fromExec {
+		return now.Add(delay)
+	}
+	// On cold-start /proc scan or reload, consult actual process age so already-running
+	// workloads skip the warm-up delay immediately.
+	if ar, ok := d.proc.(procfs.AgeReader); ok {
+		if age, err := ar.ProcessAge(pid); err == nil {
+			if age >= delay {
+				return time.Time{}
+			}
+			return now.Add(delay - age)
+		}
+	}
+	return now.Add(delay)
+}
+
+func (d *Dispatcher) handleWarmupTick(ctx context.Context, tick warmupTick) {
+	mp, ok := d.managed[tick.pid]
+	if !ok || mp.warmupGen != tick.gen {
+		return
+	}
+	delete(d.warmupTimers, tick.pid)
+	mp.rtReadyAt = time.Time{}
+	d.logger.Info("dispatcher: RT warm-up finished, reconciling",
+		"pid", tick.pid,
+		"comm", mp.identity.Comm,
+		"profile", mp.profile.Name,
+	)
+	d.reconcile(ctx)
+}
+
+// clampContractForRTWarmup holds a newly started RT-eligible process in its non-RT base policy
+// (without SCHED_RESET_ON_FORK, affinity=all, compositor_boost=false) so native audio/RT threads
+// (e.g. PipeWire FF 83) can initialize without hitting Linux kernel EPERM from SCHED_RESET_ON_FORK.
+func clampContractForRTWarmup(c config.Contract, prof *config.Profile, remaining time.Duration) config.Contract {
+	before := c.Policy().String()
+	c.Priority = 0
+	if prof != nil && prof.Base.Scheduler != "" && !prof.Base.Scheduler.IsRT() {
+		c.Scheduler = prof.Base.Scheduler
+		c.Nice = prof.Base.NiceValue()
+	} else {
+		c.Scheduler = config.SchedOther
+		c.Nice = -20
+	}
+	c.Affinity = topology.RoleAll
+	c.CompositorBoost = false
+	delayMS := 0
+	if prof != nil {
+		delayMS = prof.RTDelayMS
+	}
+	c.Trace = append(c.Trace, config.ReasonStep{
+		Stage:   "rt_warmup",
+		Summary: fmt.Sprintf("%s -> %s", before, c.Policy().String()),
+		Reason:  fmt.Sprintf("deferring RT for %s (%dms rt_delay_ms) so native audio/RT init completes without SCHED_RESET_ON_FORK", remaining.Round(time.Millisecond), delayMS),
+	})
+	return c
 }
 
 func sortedKeys(m map[string]struct{}) []string {

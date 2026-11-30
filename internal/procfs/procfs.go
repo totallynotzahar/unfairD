@@ -2,6 +2,7 @@ package procfs
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -10,8 +11,15 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+	"unsafe"
 
 	"github.com/totallynotzahar/unfairD/internal/config"
+)
+
+const (
+	defaultClockTicks uint64 = 100 // Linux USER_HZ fallback when AT_CLKTCK is unavailable
+	auxvATClkTck      uint64 = 17  // <linux/auxvec.h> AT_CLKTCK
 )
 
 // Linux kernel scheduling policy constants (<linux/sched.h>).
@@ -28,14 +36,15 @@ const (
 
 // ThreadStat holds parsed scheduling metadata from /proc/<pid>/task/<tid>/stat.
 type ThreadStat struct {
-	PID        int              `json:"pid"`
-	TID        int              `json:"tid"`
-	Comm       string           `json:"comm"`
-	State      string           `json:"state"`
-	Nice       int              `json:"nice"`
-	RTPriority int              `json:"rt_priority"`
-	PolicyRaw  uint32           `json:"policy_raw"`
-	Scheduler  config.Scheduler `json:"scheduler"`
+	PID            int              `json:"pid"`
+	TID            int              `json:"tid"`
+	Comm           string           `json:"comm"`
+	State          string           `json:"state"`
+	Nice           int              `json:"nice"`
+	StartTimeTicks uint64           `json:"start_time_ticks,omitempty"`
+	RTPriority     int              `json:"rt_priority"`
+	PolicyRaw      uint32           `json:"policy_raw"`
+	Scheduler      config.Scheduler `json:"scheduler"`
 }
 
 // Reader abstracts /proc inspection so workers, enforcer, and compositor are unit-testable.
@@ -47,19 +56,32 @@ type Reader interface {
 	ListThreadStats(pid int) ([]ThreadStat, error)
 }
 
+// AgeReader is an optional extension to Reader for querying process age from /proc/<pid>/stat
+// (field 22 starttime) and /proc/uptime so cold-start resyncs can skip rt_delay_ms on old processes.
+type AgeReader interface {
+	ProcessAge(pid int) (time.Duration, error)
+}
+
 // LinuxReader reads process and thread metadata from a Linux procfs mount.
 type LinuxReader struct {
-	Root string
+	Root       string
+	ClockTicks uint64 // ticks per second (USER_HZ); defaults to AT_CLKTCK / 100
 }
 
 // NewLinuxReader returns a Reader backed by /proc.
 func NewLinuxReader() *LinuxReader {
-	return &LinuxReader{Root: "/proc"}
+	return &LinuxReader{
+		Root:       "/proc",
+		ClockTicks: detectClockTicks("/proc/self/auxv"),
+	}
 }
 
 // NewLinuxReaderAt returns a Reader backed by a custom procfs root (for tests).
 func NewLinuxReaderAt(root string) *LinuxReader {
-	return &LinuxReader{Root: root}
+	return &LinuxReader{
+		Root:       root,
+		ClockTicks: defaultClockTicks,
+	}
 }
 
 // ReadProcess reads comm, exe, and cmdline for a single PID.
@@ -197,6 +219,10 @@ func ParseStatLine(pid int, line string) (ThreadStat, error) {
 	if err != nil {
 		return ThreadStat{}, fmt.Errorf("procfs: parse nice: %w", err)
 	}
+	startTicks, err := strconv.ParseUint(rest[19], 10, 64) // Field 22: starttime
+	if err != nil {
+		return ThreadStat{}, fmt.Errorf("procfs: parse starttime: %w", err)
+	}
 	rtPrio, err := strconv.Atoi(rest[37]) // Field 40: rt_priority
 	if err != nil {
 		return ThreadStat{}, fmt.Errorf("procfs: parse rt_priority: %w", err)
@@ -210,14 +236,15 @@ func ParseStatLine(pid int, line string) (ThreadStat, error) {
 	sched, _ := LinuxPolicyToScheduler(rawPolicy)
 
 	return ThreadStat{
-		PID:        pid,
-		TID:        tid,
-		Comm:       comm,
-		State:      rest[0],
-		Nice:       niceVal,
-		RTPriority: rtPrio,
-		PolicyRaw:  rawPolicy,
-		Scheduler:  sched,
+		PID:            pid,
+		TID:            tid,
+		Comm:           comm,
+		State:          rest[0],
+		Nice:           niceVal,
+		StartTimeTicks: startTicks,
+		RTPriority:     rtPrio,
+		PolicyRaw:      rawPolicy,
+		Scheduler:      sched,
 	}, nil
 }
 
@@ -261,6 +288,79 @@ func SchedulerToLinuxPolicy(s config.Scheduler) (uint32, error) {
 // IsNotExist reports whether err indicates a vanished process or thread (ENOENT / ESRCH).
 func IsNotExist(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT)
+}
+
+// ReadUptime reads system uptime from <Root>/uptime.
+func (r *LinuxReader) ReadUptime() (time.Duration, error) {
+	raw, err := os.ReadFile(filepath.Join(r.Root, "uptime"))
+	if err != nil {
+		return 0, err
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return 0, fmt.Errorf("procfs: empty uptime file")
+	}
+	sec, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || sec < 0 {
+		return 0, fmt.Errorf("procfs: invalid uptime %q: %w", fields[0], err)
+	}
+	return time.Duration(sec * float64(time.Second)), nil
+}
+
+// ProcessAge computes how long pid has been running from /proc/<pid>/stat starttime and /proc/uptime.
+func (r *LinuxReader) ProcessAge(pid int) (time.Duration, error) {
+	statPath := filepath.Join(r.Root, strconv.Itoa(pid), "stat")
+	data, err := os.ReadFile(statPath)
+	if err != nil {
+		return 0, err
+	}
+	st, err := ParseStatLine(pid, string(data))
+	if err != nil {
+		return 0, err
+	}
+	uptime, err := r.ReadUptime()
+	if err != nil {
+		return 0, err
+	}
+	hz := r.ClockTicks
+	if hz == 0 {
+		hz = defaultClockTicks
+	}
+	startDur := time.Duration(float64(st.StartTimeTicks) / float64(hz) * float64(time.Second))
+	age := uptime - startDur
+	if age < 0 {
+		age = 0
+	}
+	return age, nil
+}
+
+func detectClockTicks(auxvPath string) uint64 {
+	raw, err := os.ReadFile(auxvPath)
+	if err != nil {
+		return defaultClockTicks
+	}
+	wordSize := int(unsafe.Sizeof(uintptr(0)))
+	entrySize := wordSize * 2
+	if entrySize == 0 || len(raw) < entrySize {
+		return defaultClockTicks
+	}
+	for off := 0; off+entrySize <= len(raw); off += entrySize {
+		var key, val uint64
+		if wordSize == 8 {
+			key = binary.NativeEndian.Uint64(raw[off : off+8])
+			val = binary.NativeEndian.Uint64(raw[off+8 : off+16])
+		} else {
+			key = uint64(binary.NativeEndian.Uint32(raw[off : off+4]))
+			val = uint64(binary.NativeEndian.Uint32(raw[off+4 : off+8]))
+		}
+		if key == 0 {
+			break
+		}
+		if key == auxvATClkTck && val > 0 {
+			return val
+		}
+	}
+	return defaultClockTicks
 }
 
 func formatCmdline(raw []byte) string {
