@@ -1,0 +1,294 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/totallynotzahar/unfairD/internal/topology"
+)
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func loadSampleConfig(t *testing.T) *GlobalConfig {
+	t.Helper()
+	dir := t.TempDir()
+
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `
+	{
+	  socket_path: /run/unfaird/control.sock
+	  profiles_dir: profiles.d
+	  compositor: {
+	    enabled: true
+	    scheduler: RR
+	    step: 2
+	    xwayland_step: 1
+	    max_priority: 45
+	  }
+	  global_caps: [
+	    {
+	      when: {
+	        power_profile: [
+	          balanced
+	          power-saver
+	        ]
+	      }
+	      cap: {
+	        scheduler: OTHER
+	        nice: -20
+	      }
+	      force_affinity: all
+	      reason: "No RT outside performance"
+	    }
+	  ]
+	}
+	`)
+
+	writeTestFile(t, filepath.Join(dir, "profiles.d", "osu.hjson"), `
+	{
+	  name: osu-lazer
+	  tags: [
+	    game
+	    rt_candidate
+	  ]
+	  worker_mode: rolling
+	  debounce_ms: 100
+	  resync_ms: 1000
+	  match: {
+	    comm_regex: "(?i)^osu!"
+	    cmdline_regex: "(?i)(osu!|osu-lazer|osu\\.AppImage)"
+	    exclude_cmdline_regex: "(?i)grep"
+	  }
+	  base: {
+	    scheduler: OTHER
+	    nice: -20
+	    affinity: all
+	  }
+	  overrides: [
+	    {
+	      when: {
+	        power_profile: ["performance"]
+	      }
+	      policy: {
+	        scheduler: FIFO
+	        priority: 1
+	        affinity: p_cores_phys
+	        compositor_boost: true
+	      }
+	      reason: "Performance RT mode"
+	    }
+	  ]
+	}
+	`)
+
+	writeTestFile(t, filepath.Join(dir, "profiles.d", "vpn.hjson"), `
+	{
+	  name: vpn-sing-box
+	  tags: ["vpn", "network"]
+	  worker_mode: oneshot
+	  match: {
+	    comm_regex: "(?i)^sing-box$"
+	  }
+	  base: {
+	    scheduler: OTHER
+	    nice: -15
+	    affinity: all
+	  }
+	  overrides: [
+	    {
+	      when: { active_tags_any: ["game", "streaming"] }
+	      cap: { scheduler: "OTHER", nice: -10 }
+	      reason: "Yield to active game or stream"
+	    }
+	    {
+	      when: { active_tags_any: ["streaming"] }
+	      cap: { scheduler: "OTHER", nice: -6 }
+	      reason: "Yield even more to Sunshine"
+	    }
+	  ]
+	}
+	`)
+
+	writeTestFile(t, filepath.Join(dir, "profiles.d", "vpn-weak.hjson"), `
+	{
+	  name: vpn-weak-client
+	  tags: ["vpn"]
+	  worker_mode: oneshot
+	  match: {
+	    comm_regex: "^weakvpn$"
+	  }
+	  base: {
+	    scheduler: OTHER
+	    nice: -5
+	    affinity: all
+	  }
+	  overrides: [
+	    {
+	      when: { active_tags_any: ["game"] }
+	      cap: { scheduler: "OTHER", nice: -10 }
+	      reason: "Cap should never raise nice -5 to -10"
+	    }
+	  ]
+	}
+	`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load sample config: %v", err)
+	}
+	return cfg
+}
+
+func TestMatcherLogicalANDAndHardcodedSelfExclusion(t *testing.T) {
+	cfg := loadSampleConfig(t)
+
+	// Logical AND: comm matches osu! AND cmdline matches osu! -> match.
+	p := cfg.MatchProcessWithSelfPID(ProcessIdentity{
+		PID:     4242,
+		Comm:    "osu!",
+		Exe:     "/tmp/.mount_osu/osu!",
+		Cmdline: "/tmp/.mount_osu/osu! --wayland",
+	}, 1000)
+	if p == nil || p.Name != "osu-lazer" {
+		t.Fatalf("expected osu-lazer match, got %v", p)
+	}
+
+	// Logical AND failure: comm matches, cmdline does NOT -> no match.
+	p = cfg.MatchProcessWithSelfPID(ProcessIdentity{
+		PID:     4243,
+		Comm:    "osu!",
+		Exe:     "/usr/bin/other",
+		Cmdline: "/usr/bin/other --foo",
+	}, 1000)
+	if p != nil {
+		t.Fatalf("expected nil when cmdline_regex does not match (logical AND), got %s", p.Name)
+	}
+
+	// Exclude regex prevents match.
+	p = cfg.MatchProcessWithSelfPID(ProcessIdentity{
+		PID:     4244,
+		Comm:    "osu!",
+		Cmdline: "grep osu!",
+	}, 1000)
+	if p != nil {
+		t.Fatalf("expected nil due to exclude_cmdline_regex, got %s", p.Name)
+	}
+
+	// Hardcoded self-exclusion by PID even if comm/cmdline somehow matched.
+	p = cfg.MatchProcessWithSelfPID(ProcessIdentity{
+		PID:     1000,
+		Comm:    "osu!",
+		Cmdline: "osu!",
+	}, 1000)
+	if p != nil {
+		t.Fatalf("expected nil for self PID, got %s", p.Name)
+	}
+
+	// Hardcoded self-exclusion by binary name "unfaird".
+	p = cfg.MatchProcessWithSelfPID(ProcessIdentity{
+		PID:     5555,
+		Comm:    "unfaird",
+		Exe:     "/usr/local/bin/unfaird",
+		Cmdline: "unfaird inspect osu!",
+	}, 1000)
+	if p != nil {
+		t.Fatalf("expected nil for unfaird binary, got %s", p.Name)
+	}
+}
+
+func TestResolveLiveHotSwapOsuPerformanceVsBalanced(t *testing.T) {
+	cfg := loadSampleConfig(t)
+	var osu *Profile
+	for _, p := range cfg.Profiles {
+		if p.Name == "osu-lazer" {
+			osu = p
+			break
+		}
+	}
+	if osu == nil {
+		t.Fatal("osu-lazer profile not found")
+	}
+
+	// Performance -> FIFO 1 + p_cores_phys + compositor_boost=true.
+	perf := Resolve(cfg, osu, EnvContext{
+		PowerProfile:    "performance",
+		CompositorStack: "wayland",
+	})
+	if perf.Scheduler != SchedFIFO || perf.Priority != 1 || perf.Affinity != topology.RolePCoresPhys || !perf.CompositorBoost {
+		t.Fatalf("unexpected performance contract: %+v", perf)
+	}
+
+	// Balanced -> Global cap forces OTHER nice=-20 + affinity=all + compositor_boost=false.
+	bal := Resolve(cfg, osu, EnvContext{
+		PowerProfile:    "balanced",
+		CompositorStack: "wayland",
+	})
+	if bal.Scheduler != SchedOther || bal.Nice != -20 || bal.Affinity != topology.RoleAll || bal.CompositorBoost {
+		t.Fatalf("unexpected balanced contract: %+v", bal)
+	}
+	if perf.EqualTarget(bal) {
+		t.Fatal("expected performance and balanced contracts to differ")
+	}
+}
+
+func TestResolveCapsStrictestWinsAndNeverRaises(t *testing.T) {
+	cfg := loadSampleConfig(t)
+	var vpn, weak *Profile
+	for _, p := range cfg.Profiles {
+		switch p.Name {
+		case "vpn-sing-box":
+			vpn = p
+		case "vpn-weak-client":
+			weak = p
+		}
+	}
+
+	// Idle: sing-box stays at base nice -15.
+	idle := Resolve(cfg, vpn, EnvContext{PowerProfile: "performance"})
+	if idle.Scheduler != SchedOther || idle.Nice != -15 {
+		t.Fatalf("idle vpn = %+v, want OTHER -15", idle)
+	}
+
+	// Game + streaming active: both caps (-10 and -6) match -> strictest (-6) must win.
+	both := Resolve(cfg, vpn, EnvContext{
+		PowerProfile: "performance",
+		ActiveTags: map[string]struct{}{
+			"game":      {},
+			"streaming": {},
+		},
+	})
+	if both.Scheduler != SchedOther || both.Nice != -6 {
+		t.Fatalf("game+streaming vpn = %+v, want strictest cap OTHER -6", both)
+	}
+
+	// Weak VPN at nice -5 with cap -10 -> must NOT be raised to -10; stays -5.
+	weakRes := Resolve(cfg, weak, EnvContext{
+		PowerProfile: "performance",
+		ActiveTags:   map[string]struct{}{"game": {}},
+	})
+	if weakRes.Scheduler != SchedOther || weakRes.Nice != -5 {
+		t.Fatalf("weak vpn raised by cap! got %+v, want OTHER -5", weakRes)
+	}
+}
+
+func TestValidationRejectsUnsafeCompositorCap(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `
+	{
+	  compositor: {
+	    max_priority: 50
+	  }
+	}
+	`)
+	if _, err := Load(filepath.Join(dir, "config.hjson")); err == nil {
+		t.Fatal("expected error for compositor.max_priority >= 50 (IRQ threshold)")
+	}
+}
