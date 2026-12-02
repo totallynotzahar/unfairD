@@ -1,0 +1,49 @@
+# Recommended default profile for Moonlight game streaming client
+# Package-managed template — do not edit directly; override individual fields in ../user/moonlight.hjson.
+{
+  name: "moonlight"
+  description: "Moonlight game streaming client"
+  priority_order: 70
+  tags: ["streaming"]
+  worker_mode: "rolling"
+  debounce_ms: 100
+  resync_ms: 1000
+
+  match: {
+    comm_regex: "^moonlight(-qt)?$"
+    exclude_cmdline_regex: "(unfaird)"
+  }
+
+  threads: [
+    {
+      category: "native"
+      label: "PipeWire / JACK / high-prio RT audio"
+      match: { scheduler: "FIFO", min_priority: 50 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Native RR audio / rtkit threads"
+      match: { scheduler: "RR", min_priority: 2 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Shader compilers / disk I/O workers"
+      match: { scheduler: "BATCH" }
+      action: "protect"
+    }
+  ]
+
+  general: {
+    scheduler: "OTHER"
+    nice: -15
+    affinity: "all"
+  }
+
+  power_plans: {
+    power-saver: {
+      nice: -5
+    }
+  }
+}

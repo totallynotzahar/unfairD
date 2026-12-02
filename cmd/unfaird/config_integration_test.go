@@ -16,16 +16,20 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load sample config %s: %v", cfgPath, err)
 	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings on shipped sample config, got %+v", cfg.Warnings)
+	}
 	if len(cfg.Profiles) != 5 {
 		t.Fatalf("expected 5 sample profiles, got %d", len(cfg.Profiles))
 	}
 	if got := cfg.RTTimeLimitUS(); got != config.DefaultRTTimeLimitUS {
 		t.Fatalf("sample config rt_time_limit = %d us, want %d us (10s)", got, config.DefaultRTTimeLimitUS)
 	}
-	if len(cfg.ProtectedThreads) != 3 ||
-		cfg.ProtectedThreads[1].Scheduler != config.SchedFIFO || cfg.ProtectedThreads[1].MinPriority == nil || *cfg.ProtectedThreads[1].MinPriority != 50 ||
-		cfg.ProtectedThreads[2].Scheduler != config.SchedRR || cfg.ProtectedThreads[2].MinPriority == nil || *cfg.ProtectedThreads[2].MinPriority != 2 {
-		t.Fatalf("sample config protected_threads = %+v, want BATCH + FIFO min_priority=50 + RR min_priority=2", cfg.ProtectedThreads)
+	if cfg.Compositor.Step != 2 || cfg.Compositor.XWaylandStep != 1 || cfg.Compositor.MaxPriority != 45 {
+		t.Fatalf("sample config compositor = %+v, want step=2 xwayland_step=1 max_priority=45", cfg.Compositor)
+	}
+	if !cfg.Sensors.PowerProfiles.IsEnabled() {
+		t.Fatal("sample config sensors.power_profiles.enabled should be true")
 	}
 
 	findProf := func(proc config.ProcessIdentity) *config.Profile {
@@ -43,6 +47,15 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	vpn := findProf(config.ProcessIdentity{PID: 13, Comm: "sing-box", Exe: "/usr/bin/sing-box"})
 	moonlight := findProf(config.ProcessIdentity{PID: 14, Comm: "moonlight-qt", Exe: "/usr/bin/moonlight-qt"})
 
+	// Per-profile native thread protection lives inside each profile now.
+	if len(osu.Threads) != 3 ||
+		osu.Threads[0].Match.Scheduler != config.SchedFIFO || osu.Threads[0].Match.MinPriority == nil || *osu.Threads[0].Match.MinPriority != 50 ||
+		osu.Threads[1].Match.Scheduler != config.SchedRR || osu.Threads[1].Match.MinPriority == nil || *osu.Threads[1].Match.MinPriority != 2 ||
+		osu.Threads[2].Match.Scheduler != config.SchedBatch {
+		t.Fatalf("osu per-profile threads = %+v, want FIFO>=50 + RR>=2 + BATCH (native protect)", osu.Threads)
+	}
+
+	powerSaver := config.EnvContext{PowerProfile: "power-saver", CompositorStack: "wayland"}
 	balanced := config.EnvContext{PowerProfile: "balanced", CompositorStack: "wayland"}
 	perf := config.EnvContext{PowerProfile: "performance", CompositorStack: "wayland"}
 	perfGaming := config.EnvContext{
@@ -51,11 +64,15 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		ActiveTags:      map[string]struct{}{"game": {}, "streaming": {}},
 	}
 
-	// osu!: rt_delay_ms=5000; balanced -> OTHER -20 all; performance -> FIFO 1 p_cores_phys comp_boost=true
+	// osu!: rt_delay_ms=5000; power-saver -> OTHER -5 all; balanced -> OTHER -20 all; performance -> FIFO 1 p_cores_phys comp_boost=true
 	if osu.RTDelayMS != 5000 {
 		t.Fatalf("osu rt_delay_ms = %d, want 5000", osu.RTDelayMS)
 	}
-	c := config.Resolve(cfg, osu, balanced)
+	c := config.Resolve(cfg, osu, powerSaver)
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll || c.CompositorBoost {
+		t.Fatalf("osu power-saver = %+v", c)
+	}
+	c = config.Resolve(cfg, osu, balanced)
 	if c.Scheduler != config.SchedOther || c.Nice != -20 || c.Affinity != topology.RoleAll || c.CompositorBoost {
 		t.Fatalf("osu balanced = %+v", c)
 	}
@@ -74,12 +91,16 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		t.Fatalf("sunshine performance = %+v", c)
 	}
 
-	// minecraft: OTHER -15 all in both balanced and performance (no RT, no pinning)
+	// minecraft: OTHER -15 all in both balanced and performance, OTHER -5 in power-saver
 	for _, env := range []config.EnvContext{balanced, perf} {
 		c = config.Resolve(cfg, mc, env)
 		if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll || c.CompositorBoost {
 			t.Fatalf("minecraft (%s) = %+v", env.PowerProfile, c)
 		}
+	}
+	c = config.Resolve(cfg, mc, powerSaver)
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll {
+		t.Fatalf("minecraft power-saver = %+v", c)
 	}
 
 	// vpn: oneshot, OTHER -15 all idle; capped to OTHER -10 when game/streaming active
@@ -101,7 +122,7 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		t.Fatalf("moonlight = %+v", c)
 	}
 
-	// ananicy override plan covers compositor + all 5 sample profiles with expected names.
+	// ananicy override plan covers compositor + all 5 enabled sample profiles.
 	planned := ananicy.Plan(cfg)
 	if len(planned) != 6 {
 		t.Fatalf("expected 6 planned ananicy override files (compositor + 5 profiles), got %d: %+v", len(planned), planned)

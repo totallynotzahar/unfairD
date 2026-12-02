@@ -33,13 +33,15 @@ type Response struct {
 
 // ReloadResult summarizes a live configuration reload.
 type ReloadResult struct {
-	ConfigPath     string `json:"config_path"`
-	ProfilesLoaded int    `json:"profiles_loaded"`
+	ConfigPath     string                 `json:"config_path"`
+	ProfilesLoaded int                    `json:"profiles_loaded"`
+	Warnings       []config.ConfigWarning `json:"warnings,omitempty"`
 }
 
 // OverrideResult confirms setting or clearing a manual policy override.
 type OverrideResult struct {
-	Target  string         `json:"target"`
-	Cleared bool           `json:"cleared"`
-	Policy  *config.Policy `json:"policy,omitempty"`
+	Target   string                 `json:"target"`
+	Cleared  bool                   `json:"cleared"`
+	Policy   *config.Policy         `json:"policy,omitempty"`
+	Warnings []config.ConfigWarning `json:"warnings,omitempty"`
 }

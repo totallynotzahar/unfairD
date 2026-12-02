@@ -1,0 +1,58 @@
+# Recommended default profile for Sunshine game streaming host
+# Package-managed template — do not edit directly; override individual fields in ../user/sunshine.hjson.
+#
+# Performance uses FIFO 2 across all cores so Sunshine sits strictly above osu! (FIFO 1),
+# while the graphical compositor stays +2 above Sunshine (kwin_wayland RR 4 > Xwayland RR 3 > Sunshine FF 2).
+{
+  name: "sunshine"
+  description: "Sunshine game streaming host"
+  priority_order: 110
+  tags: ["streaming", "rt_sensitive"]
+  worker_mode: "rolling"
+  debounce_ms: 100
+  resync_ms: 1000
+
+  match: {
+    comm_regex: "^sunshine$"
+    exclude_cmdline_regex: "(sunshine-setup|unfaird)"
+  }
+
+  threads: [
+    {
+      category: "native"
+      label: "PipeWire / JACK / high-prio RT audio"
+      match: { scheduler: "FIFO", min_priority: 50 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Native RR audio / rtkit threads"
+      match: { scheduler: "RR", min_priority: 2 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Shader compilers / disk I/O workers"
+      match: { scheduler: "BATCH" }
+      action: "protect"
+    }
+  ]
+
+  general: {
+    scheduler: "OTHER"
+    nice: -20
+    affinity: "all"
+  }
+
+  power_plans: {
+    power-saver: {
+      nice: -5
+    }
+    performance: {
+      scheduler: "FIFO"
+      priority: 2
+      affinity: "all"
+      compositor_boost: true
+    }
+  }
+}

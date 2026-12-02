@@ -150,7 +150,7 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	}
 
 	// Note: Enforcer has default protected_threads including RR:2.
-	enf := enforcer.New(env, env, config.DefaultProtectedThreads())
+	enf := enforcer.New(env, env)
 	mgr := NewManager(defaultCompConfig(), env, enf)
 
 	// Step 1: Boost for osu! at FF 1 -> kwin_wayland RR 3, Xwayland RR 2.
@@ -229,7 +229,7 @@ func TestX11BoostAndRestore(t *testing.T) {
 		},
 	}
 
-	enf := enforcer.New(env, env, config.DefaultProtectedThreads())
+	enf := enforcer.New(env, env)
 	mgr := NewManager(defaultCompConfig(), env, enf)
 
 	if err := mgr.EnsureBoost(10); err != nil {

@@ -41,12 +41,14 @@ type Options struct {
 
 // DaemonStatus is a structured runtime snapshot exposed to CLI/IPC (`unfaird status`).
 type DaemonStatus struct {
-	PowerProfile    string           `json:"power_profile"`
-	CompositorStack string           `json:"compositor_stack"`
-	Compositor      compositor.State `json:"compositor"`
-	ActiveTags      []string         `json:"active_tags"`
-	Managed         []worker.Status  `json:"managed"`
-	ResyncCount     int64            `json:"resync_count"`
+	PowerProfile         string                 `json:"power_profile"`
+	PowerProfilesEnabled bool                   `json:"power_profiles_enabled"`
+	CompositorStack      string                 `json:"compositor_stack"`
+	Compositor           compositor.State       `json:"compositor"`
+	ActiveTags           []string               `json:"active_tags"`
+	Managed              []worker.Status        `json:"managed"`
+	ResyncCount          int64                  `json:"resync_count"`
+	Warnings             []config.ConfigWarning `json:"warnings,omitempty"`
 }
 
 // InspectResult describes how unfaird classifies and resolves a specific PID (`unfaird inspect`).
@@ -69,11 +71,13 @@ type DryRunEntry struct {
 
 // DryRunReport summarizes what unfaird would enforce without touching the OS.
 type DryRunReport struct {
-	PowerProfile    string        `json:"power_profile"`
-	CompositorStack string        `json:"compositor_stack"`
-	ActiveTags      []string      `json:"active_tags"`
-	DesiredMaxRT    int           `json:"desired_max_rt"`
-	Entries         []DryRunEntry `json:"entries"`
+	PowerProfile         string                 `json:"power_profile"`
+	PowerProfilesEnabled bool                   `json:"power_profiles_enabled"`
+	CompositorStack      string                 `json:"compositor_stack"`
+	ActiveTags           []string               `json:"active_tags"`
+	DesiredMaxRT         int                    `json:"desired_max_rt"`
+	Entries              []DryRunEntry          `json:"entries"`
+	Warnings             []config.ConfigWarning `json:"warnings,omitempty"`
 }
 
 type managedProc struct {
@@ -190,6 +194,9 @@ func (d *Dispatcher) Ready() <-chan struct{} {
 func (d *Dispatcher) Run(ctx context.Context) error {
 	defer close(d.doneCh)
 
+	// Log any non-fatal configuration warnings (fallbacks, RT > 40, compositor ceiling).
+	d.logConfigWarnings(d.cfg)
+
 	// Read initial power profile synchronously before subscribing to changes.
 	if d.powerSource != nil {
 		if prof := d.powerSource.CurrentProfile(); prof != "" {
@@ -242,9 +249,14 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 
 		case prof := <-powerCh:
 			if prof != "" && prof != d.powerProfile {
-				d.logger.Info("dispatcher: power profile changed", "from", d.powerProfile, "to", prof)
+				prev := d.powerProfile
 				d.powerProfile = prof
-				d.reconcile(ctx)
+				if d.cfg.Sensors.PowerProfiles.IsEnabled() {
+					d.logger.Info("dispatcher: power profile changed", "from", prev, "to", prof)
+					d.reconcile(ctx)
+				} else {
+					d.logger.Debug("dispatcher: power profile changed while sensor disabled (staying on general)", "from", prev, "to", prof)
+				}
 			}
 
 		case tick := <-d.warmupCh:
@@ -292,9 +304,14 @@ func (d *Dispatcher) Reload(ctx context.Context, newCfg *config.GlobalConfig) er
 	}
 	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
 		d.cfg = newCfg
-		d.enforcer.SetProtected(newCfg.ProtectedThreads)
+		d.logConfigWarnings(newCfg)
 		d.enforcer.SetRTTimeLimitUS(newCfg.RTTimeLimitUS())
 		d.compositor.UpdateConfig(newCfg.Compositor)
+		if newCfg.Sensors.PowerProfiles.IsEnabled() && d.powerSource != nil {
+			if prof := d.powerSource.CurrentProfile(); prof != "" {
+				d.powerProfile = prof
+			}
+		}
 		return d.fullResync(loopCtx)
 	})
 	if err != nil {
@@ -304,6 +321,20 @@ func (d *Dispatcher) Reload(ctx context.Context, newCfg *config.GlobalConfig) er
 		return nil
 	}
 	return raw.(error)
+}
+
+// ConfigWarnings returns RT warnings for a manual override against the current active configuration.
+func (d *Dispatcher) CheckManualOverrideWarnings(ctx context.Context, target string, pol *config.Policy) []config.ConfigWarning {
+	if pol == nil {
+		return nil
+	}
+	raw, err := d.doControl(ctx, func(_ context.Context) any {
+		return config.CheckPolicyRTWarnings(d.cfg, "override:"+target, "policy", *pol)
+	})
+	if err != nil || raw == nil {
+		return nil
+	}
+	return raw.([]config.ConfigWarning)
 }
 
 // SetManualOverride sets (or clears, when pol == nil) a manual policy override
@@ -348,8 +379,16 @@ func DryRun(cfg *config.GlobalConfig, proc procfs.Reader, powerProfile string, s
 	if selfPID <= 0 {
 		selfPID = os.Getpid()
 	}
+	powerEnabled := cfg.Sensors.PowerProfiles.IsEnabled()
+	forcePower := false
 	if powerProfile == "" {
-		powerProfile = sensors.PowerProfileUnknown
+		if powerEnabled {
+			powerProfile = sensors.PowerProfileUnknown
+		} else {
+			powerProfile = "disabled"
+		}
+	} else if !powerEnabled && powerProfile != "disabled" && powerProfile != sensors.PowerProfileUnknown {
+		forcePower = true
 	}
 
 	procs, err := proc.ListProcesses()
@@ -380,15 +419,18 @@ func DryRun(cfg *config.GlobalConfig, proc procfs.Reader, powerProfile string, s
 
 	env := config.EnvContext{
 		PowerProfile:    powerProfile,
+		ForcePowerPlan:  forcePower,
 		ActiveTags:      activeTagSet,
 		CompositorStack: string(stack.Kind),
 	}
 
 	report := DryRunReport{
-		PowerProfile:    powerProfile,
-		CompositorStack: string(stack.Kind),
-		ActiveTags:      sortedKeys(activeTagSet),
-		Entries:         make([]DryRunEntry, 0, len(matched)),
+		PowerProfile:         powerProfile,
+		PowerProfilesEnabled: powerEnabled,
+		CompositorStack:      string(stack.Kind),
+		ActiveTags:           sortedKeys(activeTagSet),
+		Entries:              make([]DryRunEntry, 0, len(matched)),
+		Warnings:             slices.Clone(cfg.Warnings),
 	}
 	for _, item := range matched {
 		c := config.Resolve(cfg, item.profile, env)
@@ -639,7 +681,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		for _, pid := range remPIDs {
 			mp := d.toRemove[pid]
 			if mp.worker != nil {
-				if mp.applied && (mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll) {
+				if mp.applied && (mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll || d.enforcer.HasSavedNative(pid)) {
 					revert := safeRevertContract(mp.profile.Name)
 					if err := mp.worker.UpdateContract(ctx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
 						d.logger.Warn("dispatcher: revert unmatched worker failed", "pid", pid, "error", err)
@@ -647,6 +689,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 				}
 				mp.worker.Stop()
 			}
+			d.enforcer.ForgetProcess(pid)
 			delete(d.toRemove, pid)
 		}
 	}
@@ -731,13 +774,13 @@ func (d *Dispatcher) gracefulShutdown() {
 
 	pids := d.sortedManagedPIDs()
 
-	// Step 1: Synchronous RT/affinity revert with ack barrier for every affected worker.
+	// Step 1: Synchronous RT/affinity/native revert with ack barrier for every affected worker.
 	for _, pid := range pids {
 		mp := d.managed[pid]
 		if mp.worker == nil || !mp.applied {
 			continue
 		}
-		if mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll {
+		if mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll || d.enforcer.HasSavedNative(pid) {
 			revert := safeRevertContract(mp.profile.Name)
 			if err := mp.worker.UpdateContract(shutdownCtx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
 				d.logger.Warn("dispatcher: shutdown revert failed", "pid", pid, "error", err)
@@ -778,13 +821,20 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 			managed = append(managed, mp.worker.Status())
 		}
 	}
+	effectivePower := d.powerProfile
+	powerEnabled := d.cfg.Sensors.PowerProfiles.IsEnabled()
+	if !powerEnabled {
+		effectivePower = "disabled"
+	}
 	return DaemonStatus{
-		PowerProfile:    d.powerProfile,
-		CompositorStack: string(d.compositorStack),
-		Compositor:      d.compositor.Status(),
-		ActiveTags:      sortedKeys(d.collectActiveTags()),
-		Managed:         managed,
-		ResyncCount:     d.resyncCount,
+		PowerProfile:         effectivePower,
+		PowerProfilesEnabled: powerEnabled,
+		CompositorStack:      string(d.compositorStack),
+		Compositor:           d.compositor.Status(),
+		ActiveTags:           sortedKeys(d.collectActiveTags()),
+		Managed:              managed,
+		ResyncCount:          d.resyncCount,
+		Warnings:             slices.Clone(d.cfg.Warnings),
 	}
 }
 
@@ -869,12 +919,29 @@ func (d *Dispatcher) manualOverrideFor(pid int, profileName string) *config.Poli
 
 func safeRevertContract(profileName string) config.Contract {
 	return config.Contract{
-		ProfileName: profileName,
-		Scheduler:   config.SchedOther,
-		Priority:    0,
-		Nice:        0,
-		Affinity:    topology.RoleAll,
-		WorkerMode:  config.WorkerOneshot,
+		ProfileName:   profileName,
+		Scheduler:     config.SchedOther,
+		Priority:      0,
+		Nice:          0,
+		Affinity:      topology.RoleAll,
+		WorkerMode:    config.WorkerOneshot,
+		RestoreNative: true,
+	}
+}
+
+func (d *Dispatcher) logConfigWarnings(cfg *config.GlobalConfig) {
+	if cfg == nil {
+		return
+	}
+	for _, w := range cfg.Warnings {
+		d.logger.Warn("config warning",
+			"code", w.Code,
+			"scope", w.Scope,
+			"field", w.Field,
+			"raw", w.RawValue,
+			"fallback", w.Fallback,
+			"message", w.Message,
+		)
 	}
 }
 
@@ -956,15 +1023,15 @@ func (d *Dispatcher) handleWarmupTick(ctx context.Context, tick warmupTick) {
 	d.reconcile(ctx)
 }
 
-// clampContractForRTWarmup holds a newly started RT-eligible process in its non-RT base policy
+// clampContractForRTWarmup holds a newly started RT-eligible process in its non-RT general policy
 // (without SCHED_RESET_ON_FORK, affinity=all, compositor_boost=false) so native audio/RT threads
 // (e.g. PipeWire FF 83) can initialize without hitting Linux kernel EPERM from SCHED_RESET_ON_FORK.
 func clampContractForRTWarmup(c config.Contract, prof *config.Profile, remaining time.Duration) config.Contract {
 	before := c.Policy().String()
 	c.Priority = 0
-	if prof != nil && prof.Base.Scheduler != "" && !prof.Base.Scheduler.IsRT() {
-		c.Scheduler = prof.Base.Scheduler
-		c.Nice = prof.Base.NiceValue()
+	if prof != nil && prof.General.Scheduler != "" && !prof.General.Scheduler.IsRT() {
+		c.Scheduler = prof.General.Scheduler
+		c.Nice = prof.General.NiceValue()
 	} else {
 		c.Scheduler = config.SchedOther
 		c.Nice = -20

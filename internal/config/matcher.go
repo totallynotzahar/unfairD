@@ -1,10 +1,53 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+func compileSingleRegex(pattern string) (*regexp.Regexp, error) {
+	return regexp.Compile(pattern)
+}
+
+// Compile compiles all regex fields of MatchSpec and ensures at least one positive matcher is set.
+func (m *MatchSpec) Compile() error {
+	if m.CommRegex == "" && m.ExeRegex == "" && m.CmdlineRegex == "" {
+		return fmt.Errorf("at least one of comm_regex, exe_regex, or cmdline_regex is required")
+	}
+	var err error
+	if m.CommRegex != "" {
+		if m.commRe, err = regexp.Compile(m.CommRegex); err != nil {
+			return fmt.Errorf("comm_regex: %w", err)
+		}
+	} else {
+		m.commRe = nil
+	}
+	if m.ExeRegex != "" {
+		if m.exeRe, err = regexp.Compile(m.ExeRegex); err != nil {
+			return fmt.Errorf("exe_regex: %w", err)
+		}
+	} else {
+		m.exeRe = nil
+	}
+	if m.CmdlineRegex != "" {
+		if m.cmdlineRe, err = regexp.Compile(m.CmdlineRegex); err != nil {
+			return fmt.Errorf("cmdline_regex: %w", err)
+		}
+	} else {
+		m.cmdlineRe = nil
+	}
+	if m.ExcludeCmdlineRegex != "" {
+		if m.excludeRe, err = regexp.Compile(m.ExcludeCmdlineRegex); err != nil {
+			return fmt.Errorf("exclude_cmdline_regex: %w", err)
+		}
+	} else {
+		m.excludeRe = nil
+	}
+	return nil
+}
 
 // ProcessIdentity carries the immutable /proc attributes used to match a process.
 type ProcessIdentity struct {

@@ -1,12 +1,29 @@
 # unfairD global configuration (HJSON)
 # Documentation: https://github.com/totallynotzahar/unfairD
+#
+# Tip: Any field set to "default" (or omitted) falls back to its built-in default.
+#      Invalid values also gracefully fall back to defaults with a WARN log instead of crashing the daemon.
 {
   # Local Unix domain control socket (mode 0660, owned by unfaird:unfaird).
   socket_path: "/run/unfaird/control.sock"
 
-  # Directory with modular application profiles (*.hjson).
-  # Relative paths resolve against this config file's directory.
-  profiles_dir: "profiles.d"
+  # Profile directories (relative paths resolve against this config file's directory):
+  #   - profiles/defaults : package-managed recommended templates (updated on package upgrade; do not edit here).
+  #   - profiles/user     : your partial overrides on top of defaults/ AND your own custom profiles.
+  #                         Omitted fields or fields set to "default" inherit from profiles/defaults/<name>.hjson.
+  profiles_defaults_dir: "profiles/defaults"
+  profiles_user_dir: "profiles/user"
+
+  # Active profiles enabled on this host.
+  # Only profiles listed here are matched by unfairD and synced to /etc/ananicy.d/99-unfaird-*.rules.
+  # Use `unfaird profile list` and `unfaird profile show <name>` to inspect merged profiles and sources.
+  enabled_profiles: [
+    "osu"
+    "sunshine"
+    "minecraft"
+    "moonlight"
+    "vpn"
+  ]
 
   # Log level: debug, info, warn, error.
   log_level: "info"
@@ -16,6 +33,16 @@
   # Accepts duration ("10s", "5000ms"), milliseconds (10000), or 0 / "infinity" (RLIM_INFINITY).
   # Restored to original snapshot strictly AFTER all threads return to SCHED_OTHER.
   rt_time_limit: "10s"
+
+  # Context sensors toggles.
+  sensors: {
+    # Track power-profiles-daemon (performance / balanced / power-saver) over D-Bus.
+    # Set to false on desktops without power-profiles-daemon or if you want every profile
+    # to always run strictly on its `general` policy (ignoring `power_plans`).
+    power_profiles: {
+      enabled: true
+    }
+  }
 
   # Automatic ananicy-cpp conflict avoidance:
   # unfaird.service runs `unfaird ananicy sync` on start and reload to generate
@@ -28,54 +55,29 @@
   }
 
   # Compositor State Machine ("Consumer > Producer"):
-  # Automatically raises compositor threads strictly above max(RT) workloads,
+  # Automatically raises the graphical stack strictly above max(RT) workloads,
   # and restores exact pre-boost per-TID snapshots once RT workloads exit.
+  #
+  # Priority hierarchy invariant:
+  #   Linux IRQ / driver threads (FIFO 50+)
+  #     > compositor.max_priority (default 45; hard limit < 50)
+  #     >= native compositor: kwin_wayland / Xorg  (maxRT + step, default +2)
+  #     >  translation layer: Xwayland / kwin_x11  (maxRT + xwayland_step, default +1)
+  #     >  RT applications                         (recommended 1..40; 1..99 allowed with WARN)
+  #
+  # IMPORTANT: `step` MUST be strictly greater than `xwayland_step` so Xwayland never
+  # climbs above (or equal to) the native Wayland compositor itself.
+  #
+  # NOTE on RT priority numbers for applications:
+  #   Higher RT priority numbers do NOT give more CPU speed or power — they only define
+  #   preemption order among already-RT threads. Kernel IRQ/driver threads start at FIFO 50,
+  #   so applications should stay in 1..40 (and <= compositor.max_priority - step if using
+  #   compositor_boost). Putting a heavy workload above drivers (>= 50) can freeze the system.
   compositor: {
     enabled: true
     scheduler: "RR"
-    step: 5
-    xwayland_step: 3
-    # Hard ceiling strictly below Linux IRQ kernel threads (FIFO 50).
+    step: 2
+    xwayland_step: 1
     max_priority: 45
   }
-
-  # Native threads skipped by regular application workers (never applied to compositor/manager).
-  # Uses lower-bound min_priority so native high-priority RT audio/engine threads (PipeWire FF 83/88,
-  # osu! Audio RR 2, rtkit fallback RR 20) are never demoted down to a worker's RT priority (FF 1/2),
-  # while low-priority managed RT workloads (osu! FF 1, Sunshine FF 2) remain below FIFO 50 and
-  # still promote/revert cleanly. Exact `priority` is also supported for custom rules.
-  protected_threads: [
-    { scheduler: "BATCH" }
-    { scheduler: "FIFO", min_priority: 50 }
-    { scheduler: "RR", min_priority: 2 }
-  ]
-
-  # Global safety caps evaluated after Base and Context Overrides.
-  # A cap never elevates a weaker policy; the strictest matching cap wins.
-  global_caps: [
-    {
-      when: {
-        power_profile: ["balanced", "power-saver", "unknown"]
-      }
-      cap: {
-        scheduler: "OTHER"
-        nice: -20
-      }
-      force_affinity: "all"
-      disable_compositor_boost: true
-      reason: "disable RT and core pinning outside performance power profile"
-    }
-    {
-      when: {
-        power_profile: ["power-saver"]
-      }
-      cap: {
-        scheduler: "OTHER"
-        nice: -5
-      }
-      force_affinity: "all"
-      disable_compositor_boost: true
-      reason: "limit aggressive nice boosts in power-saver mode"
-    }
-  ]
 }

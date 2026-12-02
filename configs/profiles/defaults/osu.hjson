@@ -1,0 +1,78 @@
+# Recommended default profile for osu! (Lazer / Stable)
+# Package-managed template — do not edit directly; override individual fields in ../user/osu.hjson.
+#
+# RT priority guide:
+#   - Recommended range for applications is 1..40 (Linux IRQ/driver threads start at FIFO 50).
+#   - Higher RT numbers do NOT add CPU power; they only order preemption between RT threads.
+#   - With compositor defaults (step=2, max_priority=45), keeping RT <= 43 lets kwin_wayland stay +2 above.
+{
+  name: "osu"
+  description: "osu! (Lazer / Stable) — low-latency rhythm game"
+  priority_order: 100
+  tags: ["game", "rt_sensitive"]
+  worker_mode: "rolling"
+  debounce_ms: 100
+  resync_ms: 1000
+
+  # Warm-up window before entering RT on fresh EXEC: keeps osu! in its non-RT `general` policy
+  # (without SCHED_RESET_ON_FORK) for 5s so PipeWire/BASS can claim native FIFO 83 / RR 2 audio
+  # threads cleanly without hitting kernel EPERM and falling back to rtkit (RR 20 / 200ms).
+  # Already-running osu! processes older than 5s skip this delay on daemon restart/reload.
+  rt_delay_ms: 5000
+
+  # Extra process names (in addition to match.comm_regex) neutralized in ananicy-cpp.
+  ananicy_names: ["osu!.exe"]
+
+  match: {
+    comm_regex: "^osu!$"
+    exclude_cmdline_regex: "(osu-updater|crashpad|unfaird)"
+  }
+
+  # Per-profile thread rules (evaluated top-to-bottom; unmatched threads get the profile policy).
+  # Category "native" covers threads already accelerated/classified by the application itself.
+  # Default action is "protect" (leave untouched). If you override a native rule in ../user/osu.hjson
+  # with `policy: { ... }` (action: "apply") or `action: "inherit"`, unfairD snapshots the thread's
+  # original native priority and restores it cleanly when reverting or shutting down.
+  threads: [
+    {
+      category: "native"
+      label: "PipeWire / JACK / high-prio RT audio"
+      match: { scheduler: "FIFO", min_priority: 50 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Native RR audio / rtkit threads"
+      match: { scheduler: "RR", min_priority: 2 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Shader compilers / disk I/O workers"
+      match: { scheduler: "BATCH" }
+      action: "protect"
+    }
+  ]
+
+  # General baseline policy for osu! (used across all plans unless overridden in power_plans,
+  # and always used when sensors.power_profiles.enabled is false or power profile is unknown).
+  general: {
+    scheduler: "OTHER"
+    nice: -20
+    affinity: "all"
+  }
+
+  # Per-power-plan overrides layered on top of `general` (only specify fields that differ).
+  power_plans: {
+    power-saver: {
+      nice: -5
+    }
+    # balanced inherits `general` (OTHER -20, affinity: all)
+    performance: {
+      scheduler: "FIFO"
+      priority: 1
+      affinity: "p_cores_phys"
+      compositor_boost: true
+    }
+  }
+}

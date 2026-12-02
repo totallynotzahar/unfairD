@@ -121,7 +121,7 @@ func TestStrictDeltaCheckAndProtectedThreads(t *testing.T) {
 	ops.affinity[5004] = []int{0, 2, 4, 6} // Already pinned to p_cores_phys.
 	ops.affinity[5005] = []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 
-	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf := New(proc, ops)
 	enf.SetSelfPID(9999)
 
 	res, err := enf.ApplyProcess(5000, ApplyTarget{
@@ -129,6 +129,7 @@ func TestStrictDeltaCheckAndProtectedThreads(t *testing.T) {
 		Priority:         1,
 		CPUs:             []int{0, 2, 4, 6},
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	})
 	if err != nil {
 		t.Fatalf("ApplyProcess: %v", err)
@@ -138,11 +139,6 @@ func TestStrictDeltaCheckAndProtectedThreads(t *testing.T) {
 		t.Fatalf("unexpected ApplyResult: %+v", res)
 	}
 
-	// Verify exact syscalls:
-	// - pid 5000: getrlimit (already RLIM_INFINITY -> 0 setrlimit writes!)
-	// - tid 5001, 5002, 5003: ZERO calls at all (protected)
-	// - tid 5004: only getaffinity (no setscheduler, no setaffinity)
-	// - tid 5005: setscheduler(FIFO | SCHED_RESET_ON_FORK, 1), getaffinity, setaffinity([0,2,4,6])
 	want := []syscallCall{
 		{Op: "getrlimit", PID: 5000},
 		{Op: "getaffinity", TID: 5004},
@@ -178,7 +174,7 @@ func TestRevertFromRTToOtherStrictPerTIDOrderAndClearsResetOnFork(t *testing.T) 
 	ops.affinity[6001] = []int{0, 2, 4, 6}
 	ops.affinity[6002] = []int{0, 2, 4, 6}
 
-	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf := New(proc, ops)
 	enf.SetSelfPID(9999)
 
 	allCPUs := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
@@ -187,6 +183,7 @@ func TestRevertFromRTToOtherStrictPerTIDOrderAndClearsResetOnFork(t *testing.T) 
 		Nice:             -20,
 		CPUs:             allCPUs,
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	})
 	if err != nil {
 		t.Fatalf("ApplyProcess revert: %v", err)
@@ -195,9 +192,6 @@ func TestRevertFromRTToOtherStrictPerTIDOrderAndClearsResetOnFork(t *testing.T) 
 		t.Fatalf("unexpected revert result: %+v", res)
 	}
 
-	// Verify STRICT per-TID order:
-	// For TID 6001: setscheduler(6001, SCHED_NORMAL [NO SCHED_RESET_ON_FORK], 0) -> setpriority(6001, -20) -> getaffinity -> setaffinity(all)
-	// For TID 6002: setscheduler(6002, SCHED_NORMAL [NO SCHED_RESET_ON_FORK], 0) -> setpriority(6002, -20) -> getaffinity -> setaffinity(all)
 	want := []syscallCall{
 		{Op: "setscheduler", TID: 6001, Policy: procfs.SchedNormal, Priority: 0},
 		{Op: "setpriority", TID: 6001, Nice: -20},
@@ -225,15 +219,16 @@ func TestRevertFromRTToOtherStrictPerTIDOrderAndClearsResetOnFork(t *testing.T) 
 
 func TestProtectedThreadsBypassedWhenRespectProtectedFalse(t *testing.T) {
 	ops := newMockSyscalls()
-	enf := New(&mockProcReader{}, ops, config.DefaultProtectedThreads())
+	enf := New(&mockProcReader{}, ops)
 
-	// Thread at RR:2 is in protected_threads, but when RespectProtected=false (compositor/manager),
+	// Thread at RR:2 matches default native rules, but when RespectProtected=false (compositor/manager),
 	// Enforcer MUST still boost it.
 	st := procfs.ThreadStat{PID: 700, TID: 701, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 2}
 	changed, err := enf.ApplyThread(st, ApplyTarget{
 		Scheduler:        config.SchedRR,
 		Priority:         5,
 		RespectProtected: false,
+		ThreadRules:      config.DefaultNativeThreads(),
 	})
 	if err != nil {
 		t.Fatalf("ApplyThread: %v", err)
@@ -253,10 +248,15 @@ func TestEnforcerSkipsSelfPID(t *testing.T) {
 		},
 	}
 	ops := newMockSyscalls()
-	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf := New(proc, ops)
 	enf.SetSelfPID(1234)
 
-	res, err := enf.ApplyProcess(1234, ApplyTarget{Scheduler: config.SchedFIFO, Priority: 1, RespectProtected: true})
+	res, err := enf.ApplyProcess(1234, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
+	})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -276,11 +276,10 @@ func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *tes
 	}
 
 	ops := newMockSyscalls()
-	// Simulate PipeWire / rtkit-daemon having set RLIMIT_RTTIME to 200ms (200000 us).
 	rtkitLimit := Rlimit{Cur: 200_000, Max: 200_000}
 	ops.rlimits[7000] = rtkitLimit
 
-	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf := New(proc, ops)
 	enf.SetSelfPID(9999)
 	enf.SetRTTimeLimitUS(config.DefaultRTTimeLimitUS) // 10s = 10_000_000 us
 
@@ -290,6 +289,7 @@ func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *tes
 		Priority:         1,
 		CPUs:             []int{0, 2, 4, 6},
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	}); err != nil {
 		t.Fatalf("RT entry ApplyProcess: %v", err)
 	}
@@ -313,19 +313,19 @@ func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *tes
 		t.Fatalf("rlimits[7000] = %+v, want %+v", ops.rlimits[7000], wantRaised)
 	}
 
-	// Reflect threads now being in FIFO 1.
 	proc.threads[7000][0].Scheduler = config.SchedFIFO
 	proc.threads[7000][0].RTPriority = 1
 	proc.threads[7000][1].Scheduler = config.SchedFIFO
 	proc.threads[7000][1].RTPriority = 1
 
-	// 2. Rolling resync while RLIMIT_RTTIME is still 10s -> ZERO setrlimit writes (delta-check).
+	// 2. Rolling resync while RLIMIT_RTTIME is still 10s -> ZERO setrlimit writes.
 	ops.calls = nil
 	if _, err := enf.ApplyProcess(7000, ApplyTarget{
 		Scheduler:        config.SchedFIFO,
 		Priority:         1,
 		CPUs:             []int{0, 2, 4, 6},
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	}); err != nil {
 		t.Fatalf("resync ApplyProcess: %v", err)
 	}
@@ -343,6 +343,7 @@ func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *tes
 		Priority:         1,
 		CPUs:             []int{0, 2, 4, 6},
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	}); err != nil {
 		t.Fatalf("rtkit-recovery ApplyProcess: %v", err)
 	}
@@ -357,8 +358,7 @@ func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *tes
 			ops.calls, ops.rlimits[7000])
 	}
 
-	// 4. RT exit (revert to SCHED_OTHER): MUST restore original 200ms RLIMIT_RTTIME
-	// strictly AFTER all threads have reverted to SCHED_OTHER + nice + affinity.
+	// 4. RT exit (revert to SCHED_OTHER): MUST restore original 200ms RLIMIT_RTTIME strictly AFTER thread revert.
 	ops.calls = nil
 	allCPUs := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 	if _, err := enf.ApplyProcess(7000, ApplyTarget{
@@ -366,6 +366,7 @@ func TestRTTimeLimit_RaiseBeforeRT_DeltaCheckRtkitReset_RestoreAfterOther(t *tes
 		Nice:             -20,
 		CPUs:             allCPUs,
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	}); err != nil {
 		t.Fatalf("RT exit ApplyProcess: %v", err)
 	}
@@ -398,7 +399,7 @@ func TestRTTimeLimit_InfinityMode(t *testing.T) {
 	ops := newMockSyscalls()
 	ops.rlimits[7100] = Rlimit{Cur: 200_000, Max: 200_000}
 
-	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf := New(proc, ops)
 	enf.SetSelfPID(9999)
 	enf.SetRTTimeLimitUS(config.RTTimeLimitInfinity)
 
@@ -406,6 +407,7 @@ func TestRTTimeLimit_InfinityMode(t *testing.T) {
 		Scheduler:        config.SchedFIFO,
 		Priority:         1,
 		RespectProtected: true,
+		ThreadRules:      config.DefaultNativeThreads(),
 	}); err != nil {
 		t.Fatalf("ApplyProcess infinity: %v", err)
 	}
@@ -431,39 +433,38 @@ func TestProtectedThreadsMinPriorityProtectsRtkitRR20AndPipeWireWithoutBlockingF
 	}
 
 	ops := newMockSyscalls()
-	enf := New(proc, ops, config.DefaultProtectedThreads())
+	enf := New(proc, ops)
 	enf.SetSelfPID(9999)
+	rules := config.DefaultNativeThreads()
 
-	// Verify IsProtected decisions directly.
-	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 50}) {
+	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 50}) {
 		t.Fatal("FIFO 50 should be protected by default min_priority=50")
 	}
-	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 83}) {
+	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 83}) {
 		t.Fatal("FIFO 83 should be protected")
 	}
-	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 20}) {
+	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 20}) {
 		t.Fatal("RR 20 (rtkit fallback) MUST be protected by default min_priority=2")
 	}
-	if !enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 2}) {
+	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 2}) {
 		t.Fatal("RR 2 (native Audio) MUST be protected")
 	}
-	if enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 1}) {
+	if IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 1}) {
 		t.Fatal("FIFO 1 (managed osu!) MUST NOT be protected")
 	}
-	if enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 2}) {
+	if IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 2}) {
 		t.Fatal("FIFO 2 (managed sunshine) MUST NOT be protected")
 	}
-	if enf.IsProtected(procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 1}) {
+	if IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 1}) {
 		t.Fatal("RR 1 MUST NOT be protected by min_priority=2")
 	}
 
-	// Promote process to FIFO 1: ONLY TID 8001 (OTHER) and 8007 (FIFO 2) may be touched;
-	// FF 83, FF 88, RR 20, RR 2, and BATCH MUST all be skipped.
 	res, err := enf.ApplyProcess(8000, ApplyTarget{
 		Scheduler:        config.SchedFIFO,
 		Priority:         1,
 		CPUs:             []int{0, 2, 4, 6},
 		RespectProtected: true,
+		ThreadRules:      rules,
 	})
 	if err != nil {
 		t.Fatalf("ApplyProcess promote: %v", err)
@@ -481,9 +482,122 @@ func TestProtectedThreadsMinPriorityProtectsRtkitRR20AndPipeWireWithoutBlockingF
 	ops.calls = nil
 	changed, err := enf.ApplyThread(
 		procfs.ThreadStat{PID: 700, TID: 705, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 20},
-		ApplyTarget{Scheduler: config.SchedRR, Priority: 25, RespectProtected: false},
+		ApplyTarget{Scheduler: config.SchedRR, Priority: 25, RespectProtected: false, ThreadRules: rules},
 	)
 	if err != nil || !changed || len(ops.calls) != 1 {
-		t.Fatalf("RespectProtected=false should bypass min_priority for compositor; changed=%v err=%v calls=%+v", changed, err, ops.calls)
+		t.Fatalf("RespectProtected=false should bypass native rules for compositor; changed=%v err=%v calls=%+v", changed, err, ops.calls)
+	}
+}
+
+func TestNativeThreadUserOverrideSnapshotAndRestore(t *testing.T) {
+	proc := &mockProcReader{
+		threads: map[int][]procfs.ThreadStat{
+			9000: {
+				{PID: 9000, TID: 9001, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0},
+				{PID: 9000, TID: 9002, Comm: "Audio", Scheduler: config.SchedRR, RTPriority: 2},
+				{PID: 9000, TID: 9003, Comm: "data-loop.0", Scheduler: config.SchedFIFO, RTPriority: 83},
+			},
+		},
+	}
+	ops := newMockSyscalls()
+	enf := New(proc, ops)
+	enf.SetSelfPID(9999)
+
+	minFIFO := 50
+	minRR := 2
+	// User explicitly overrides native RR>=2 to FIFO 5 while keeping FIFO>=50 protected.
+	overrideRules := []config.ThreadRule{
+		{
+			Category: config.ThreadCategoryNative,
+			Label:    "PipeWire",
+			Match:    config.ThreadMatch{Scheduler: config.SchedFIFO, MinPriority: &minFIFO},
+			Action:   config.ThreadActionProtect,
+		},
+		{
+			Category: config.ThreadCategoryNative,
+			Label:    "Audio custom priority",
+			Match:    config.ThreadMatch{Scheduler: config.SchedRR, MinPriority: &minRR},
+			Action:   config.ThreadActionApply,
+			Policy:   &config.Policy{Scheduler: config.SchedFIFO, Priority: 5},
+		},
+	}
+
+	res, err := enf.ApplyProcess(9000, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		RespectProtected: true,
+		ThreadRules:      overrideRules,
+	})
+	if err != nil {
+		t.Fatalf("ApplyProcess override: %v", err)
+	}
+	if res.SkippedProtected != 1 || res.UpdatedThreads != 2 {
+		t.Fatalf("unexpected override result: %+v", res)
+	}
+	if !enf.HasSavedNative(9000) {
+		t.Fatal("expected native Audio thread 9002 to be snapshotted before override")
+	}
+	// Verify TID 9002 got FIFO 5, TID 9001 got FIFO 1, TID 9003 untouched.
+	var got9002, got9001 bool
+	for _, c := range ops.calls {
+		if c.TID == 9003 {
+			t.Fatalf("protected PipeWire TID 9003 was touched: %+v", c)
+		}
+		if c.Op == "setscheduler" && c.TID == 9002 && c.Priority == 5 && c.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) {
+			got9002 = true
+		}
+		if c.Op == "setscheduler" && c.TID == 9001 && c.Priority == 1 && c.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) {
+			got9001 = true
+		}
+	}
+	if !got9001 || !got9002 {
+		t.Fatalf("expected TID 9001 -> FF 1 and TID 9002 -> FF 5, calls=%+v", ops.calls)
+	}
+
+	// Reflect updated state in mockProc and verify rolling resync does NOT flap TID 9002.
+	proc.threads[9000][0].Scheduler = config.SchedFIFO
+	proc.threads[9000][0].RTPriority = 1
+	proc.threads[9000][1].Scheduler = config.SchedFIFO
+	proc.threads[9000][1].RTPriority = 5
+	ops.calls = nil
+	res2, err := enf.ApplyProcess(9000, ApplyTarget{
+		Scheduler:        config.SchedFIFO,
+		Priority:         1,
+		RespectProtected: true,
+		ThreadRules:      overrideRules,
+	})
+	if err != nil {
+		t.Fatalf("resync ApplyProcess: %v", err)
+	}
+	if res2.UpdatedThreads != 0 {
+		t.Fatalf("expected 0 writes on compliant rolling resync, got res=%+v calls=%+v", res2, ops.calls)
+	}
+
+	// Shutdown/unmatch revert (RestoreNative: true): TID 9002 MUST restore back to native RR 2 (without SCHED_RESET_ON_FORK),
+	// while TID 9001 reverts to SCHED_OTHER 0!
+	ops.calls = nil
+	if _, err := enf.ApplyProcess(9000, ApplyTarget{
+		Scheduler:        config.SchedOther,
+		Nice:             0,
+		RespectProtected: true,
+		RestoreNative:    true,
+	}); err != nil {
+		t.Fatalf("RestoreNative ApplyProcess: %v", err)
+	}
+	if enf.HasSavedNative(9000) {
+		t.Fatal("expected savedNative to be cleared after RestoreNative")
+	}
+	restored9002 := false
+	reverted9001 := false
+	for _, c := range ops.calls {
+		if c.Op == "setscheduler" && c.TID == 9002 && c.Policy == procfs.SchedRR && c.Priority == 2 {
+			restored9002 = true
+		}
+		if c.Op == "setscheduler" && c.TID == 9001 && c.Policy == procfs.SchedNormal && c.Priority == 0 {
+			reverted9001 = true
+		}
+	}
+	if !restored9002 || !reverted9001 {
+		t.Fatalf("expected TID 9002 restored to native RR 2 and TID 9001 reverted to OTHER 0; calls=%+v", ops.calls)
 	}
 }

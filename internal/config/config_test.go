@@ -18,6 +18,15 @@ func writeTestFile(t *testing.T, path, content string) {
 	}
 }
 
+func hasWarningCode(warnings []ConfigWarning, code string) bool {
+	for _, w := range warnings {
+		if w.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
 func loadSampleConfig(t *testing.T) *GlobalConfig {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,7 +34,13 @@ func loadSampleConfig(t *testing.T) *GlobalConfig {
 	writeTestFile(t, filepath.Join(dir, "config.hjson"), `
 	{
 	  socket_path: /run/unfaird/control.sock
-	  profiles_dir: profiles.d
+	  profiles_defaults_dir: profiles/defaults
+	  profiles_user_dir: profiles/user
+	  enabled_profiles: [
+	    "osu-lazer"
+	    "vpn-sing-box"
+	    "vpn-weak-client"
+	  ]
 	  compositor: {
 	    enabled: true
 	    scheduler: RR
@@ -33,28 +48,13 @@ func loadSampleConfig(t *testing.T) *GlobalConfig {
 	    xwayland_step: 1
 	    max_priority: 45
 	  }
-	  global_caps: [
-	    {
-	      when: {
-	        power_profile: [
-	          balanced
-	          power-saver
-	        ]
-	      }
-	      cap: {
-	        scheduler: OTHER
-	        nice: -20
-	      }
-	      force_affinity: all
-	      reason: "No RT outside performance"
-	    }
-	  ]
 	}
 	`)
 
-	writeTestFile(t, filepath.Join(dir, "profiles.d", "osu.hjson"), `
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "osu-lazer.hjson"), `
 	{
 	  name: osu-lazer
+	  description: "osu! rhythm game"
 	  tags: [
 	    game
 	    rt_candidate
@@ -67,29 +67,26 @@ func loadSampleConfig(t *testing.T) *GlobalConfig {
 	    cmdline_regex: "(?i)(osu!|osu-lazer|osu\\.AppImage)"
 	    exclude_cmdline_regex: "(?i)grep"
 	  }
-	  base: {
+	  general: {
 	    scheduler: OTHER
 	    nice: -20
 	    affinity: all
 	  }
-	  overrides: [
-	    {
-	      when: {
-	        power_profile: ["performance"]
-	      }
-	      policy: {
-	        scheduler: FIFO
-	        priority: 1
-	        affinity: p_cores_phys
-	        compositor_boost: true
-	      }
-	      reason: "Performance RT mode"
+	  power_plans: {
+	    power-saver: {
+	      nice: -5
 	    }
-	  ]
+	    performance: {
+	      scheduler: FIFO
+	      priority: 1
+	      affinity: p_cores_phys
+	      compositor_boost: true
+	    }
+	  }
 	}
 	`)
 
-	writeTestFile(t, filepath.Join(dir, "profiles.d", "vpn.hjson"), `
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "vpn-sing-box.hjson"), `
 	{
 	  name: vpn-sing-box
 	  tags: ["vpn", "network"]
@@ -97,10 +94,15 @@ func loadSampleConfig(t *testing.T) *GlobalConfig {
 	  match: {
 	    comm_regex: "(?i)^sing-box$"
 	  }
-	  base: {
+	  general: {
 	    scheduler: OTHER
 	    nice: -15
 	    affinity: all
+	  }
+	  power_plans: {
+	    power-saver: {
+	      nice: -5
+	    }
 	  }
 	  overrides: [
 	    {
@@ -117,7 +119,7 @@ func loadSampleConfig(t *testing.T) *GlobalConfig {
 	}
 	`)
 
-	writeTestFile(t, filepath.Join(dir, "profiles.d", "vpn-weak.hjson"), `
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "vpn-weak-client.hjson"), `
 	{
 	  name: vpn-weak-client
 	  tags: ["vpn"]
@@ -125,7 +127,7 @@ func loadSampleConfig(t *testing.T) *GlobalConfig {
 	  match: {
 	    comm_regex: "^weakvpn$"
 	  }
-	  base: {
+	  general: {
 	    scheduler: OTHER
 	    nice: -5
 	    affinity: all
@@ -204,7 +206,7 @@ func TestMatcherLogicalANDAndHardcodedSelfExclusion(t *testing.T) {
 	}
 }
 
-func TestResolveLiveHotSwapOsuPerformanceVsBalanced(t *testing.T) {
+func TestResolveLiveHotSwapOsuPerformanceVsBalancedVsPowerSaver(t *testing.T) {
 	cfg := loadSampleConfig(t)
 	var osu *Profile
 	for _, p := range cfg.Profiles {
@@ -226,7 +228,7 @@ func TestResolveLiveHotSwapOsuPerformanceVsBalanced(t *testing.T) {
 		t.Fatalf("unexpected performance contract: %+v", perf)
 	}
 
-	// Balanced -> Global cap forces OTHER nice=-20 + affinity=all + compositor_boost=false.
+	// Balanced -> inherits general (OTHER nice=-20 + affinity=all + compositor_boost=false).
 	bal := Resolve(cfg, osu, EnvContext{
 		PowerProfile:    "balanced",
 		CompositorStack: "wayland",
@@ -236,6 +238,15 @@ func TestResolveLiveHotSwapOsuPerformanceVsBalanced(t *testing.T) {
 	}
 	if perf.EqualTarget(bal) {
 		t.Fatal("expected performance and balanced contracts to differ")
+	}
+
+	// Power-saver -> patches nice to -5 while keeping OTHER + affinity=all from general.
+	ps := Resolve(cfg, osu, EnvContext{
+		PowerProfile:    "power-saver",
+		CompositorStack: "wayland",
+	})
+	if ps.Scheduler != SchedOther || ps.Nice != -5 || ps.Affinity != topology.RoleAll || ps.CompositorBoost {
+		t.Fatalf("unexpected power-saver contract: %+v", ps)
 	}
 }
 
@@ -251,7 +262,7 @@ func TestResolveCapsStrictestWinsAndNeverRaises(t *testing.T) {
 		}
 	}
 
-	// Idle: sing-box stays at base nice -15.
+	// Idle: sing-box stays at general nice -15.
 	idle := Resolve(cfg, vpn, EnvContext{PowerProfile: "performance"})
 	if idle.Scheduler != SchedOther || idle.Nice != -15 {
 		t.Fatalf("idle vpn = %+v, want OTHER -15", idle)
@@ -279,26 +290,207 @@ func TestResolveCapsStrictestWinsAndNeverRaises(t *testing.T) {
 	}
 }
 
-func TestValidationRejectsUnsafeCompositorCap(t *testing.T) {
+func TestSensorsPowerProfilesDisabledUsesGeneral(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFile(t, filepath.Join(dir, "config.hjson"), `
-	{
-	  compositor: {
-	    max_priority: 50
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["osu"]
+	  sensors: { power_profiles: { enabled: false } }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "osu.hjson"), `{
+	  name: "osu"
+	  match: { comm_regex: "^osu!$" }
+	  general: { scheduler: "OTHER", nice: -18, affinity: "all" }
+	  power_plans: {
+	    performance: { scheduler: "FIFO", priority: 1, affinity: "p_cores_phys", compositor_boost: true }
 	  }
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
 	}
-	`)
-	if _, err := Load(filepath.Join(dir, "config.hjson")); err == nil {
-		t.Fatal("expected error for compositor.max_priority >= 50 (IRQ threshold)")
+	if cfg.Sensors.PowerProfiles.IsEnabled() {
+		t.Fatal("expected sensors.power_profiles.enabled to be false")
+	}
+	c := Resolve(cfg, cfg.Profiles[0], EnvContext{PowerProfile: "performance"})
+	if c.Scheduler != SchedOther || c.Nice != -18 || c.Affinity != topology.RoleAll || c.CompositorBoost {
+		t.Fatalf("when power_profiles sensor disabled, expected pure general policy (OTHER -18 all), got %+v", c)
 	}
 }
 
-func TestRTTimeLimitParsing(t *testing.T) {
+func TestOverlayDefaultsAndUserInheritanceWithDefaultKeywordAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["osu"]
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "osu.hjson"), `{
+	  name: "osu"
+	  description: "default osu"
+	  priority_order: 100
+	  worker_mode: "rolling"
+	  rt_delay_ms: 5000
+	  match: { comm_regex: "^osu!$" }
+	  general: { scheduler: "OTHER", nice: -20, affinity: "all" }
+	  power_plans: {
+	    power-saver: { nice: -5 }
+	    performance: { scheduler: "FIFO", priority: 1, affinity: "p_cores_phys", compositor_boost: true }
+	  }
+	}`)
+	// User overrides rt_delay_ms and ONLY performance.affinity, sets power-saver explicitly to "default",
+	// and enters an invalid nice (-99) which MUST gracefully fall back to -20 with a WARN!
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "osu.hjson"), `{
+	  rt_delay_ms: 2500
+	  general: {
+	    nice: -99
+	  }
+	  power_plans: {
+	    power-saver: "default"
+	    performance: {
+	      affinity: "p_cores_all"
+	    }
+	  }
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load overlay: %v", err)
+	}
+	if len(cfg.Profiles) != 1 {
+		t.Fatalf("expected 1 profile, got %d", len(cfg.Profiles))
+	}
+	osu := cfg.Profiles[0]
+	if osu.RTDelayMS != 2500 || osu.FieldSources["rt_delay_ms"] != "user" {
+		t.Fatalf("expected user rt_delay_ms=2500, got %d (src=%s)", osu.RTDelayMS, osu.FieldSources["rt_delay_ms"])
+	}
+	if osu.General.NiceValue() != -20 || osu.FieldSources["general.nice"] != "fallback" {
+		t.Fatalf("expected graceful fallback to general.nice=-20, got %d (src=%s)", osu.General.NiceValue(), osu.FieldSources["general.nice"])
+	}
+	if !hasWarningCode(cfg.Warnings, WarnInvalidValueFallback) {
+		t.Fatalf("expected invalid_value_fallback warning, got %+v", cfg.Warnings)
+	}
+
+	perf := Resolve(cfg, osu, EnvContext{PowerProfile: "performance"})
+	if perf.Scheduler != SchedFIFO || perf.Priority != 1 || perf.Affinity != topology.RolePCoresAll || !perf.CompositorBoost {
+		t.Fatalf("expected merged performance policy FIFO 1 p_cores_all comp=true, got %+v", perf)
+	}
+	ps := Resolve(cfg, osu, EnvContext{PowerProfile: "power-saver"})
+	if ps.Scheduler != SchedOther || ps.Nice != -5 {
+		t.Fatalf("expected power-saver='default' to inherit nice -5 from defaults, got %+v", ps)
+	}
+}
+
+func TestCompositorValidationFallbacks(t *testing.T) {
+	// 1. max_priority >= 50 falls back to 45 with warning.
+	dir := t.TempDir()
+	p1 := filepath.Join(dir, "max50.hjson")
+	writeTestFile(t, p1, `{ compositor: { max_priority: 50 } }`)
+	cfg1, err := Load(p1)
+	if err != nil {
+		t.Fatalf("Load max50: %v", err)
+	}
+	if cfg1.Compositor.MaxPriority != DefaultCompositorMaxPrio {
+		t.Fatalf("max_priority = %d, want fallback %d", cfg1.Compositor.MaxPriority, DefaultCompositorMaxPrio)
+	}
+	if !hasWarningCode(cfg1.Warnings, WarnInvalidValueFallback) {
+		t.Fatalf("expected fallback warning for max_priority >= 50, got %+v", cfg1.Warnings)
+	}
+
+	// 2. step <= xwayland_step falls back to step=2, xwayland_step=1 with warning.
+	p2 := filepath.Join(dir, "badstep.hjson")
+	writeTestFile(t, p2, `{ compositor: { step: 2, xwayland_step: 2 } }`)
+	cfg2, err := Load(p2)
+	if err != nil {
+		t.Fatalf("Load badstep: %v", err)
+	}
+	if cfg2.Compositor.Step != DefaultCompositorStep || cfg2.Compositor.XWaylandStep != DefaultCompositorXWaylandStep {
+		t.Fatalf("step/xwayland_step = %d/%d, want fallback 2/1", cfg2.Compositor.Step, cfg2.Compositor.XWaylandStep)
+	}
+	if !hasWarningCode(cfg2.Warnings, WarnInvalidValueFallback) {
+		t.Fatalf("expected fallback warning for step <= xwayland_step, got %+v", cfg2.Warnings)
+	}
+}
+
+func TestTwoIndependentRTWarnings(t *testing.T) {
+	cfg := newDefaultGlobalConfig("")
+	// Defaults: compositor.step=2, compositor.max_priority=45.
+
+	// Case 1: FIFO 42 + compositor_boost=true -> > 40 (Warn #1), 42+2=44 <= 45 (NO Warn #2).
+	w1 := CheckPolicyRTWarnings(cfg, "profile:test", "power_plans.performance", Policy{
+		Scheduler:       SchedFIFO,
+		Priority:        42,
+		CompositorBoost: boolPtr(true),
+	})
+	if !hasWarningCode(w1, WarnRTAboveRecommended) || hasWarningCode(w1, WarnCompositorCeilingExceeded) {
+		t.Fatalf("FIFO 42 comp=true: want ONLY rt_above_recommended, got %+v", w1)
+	}
+
+	// Case 2: FIFO 44 + compositor_boost=true -> BOTH Warn #1 (>40) AND Warn #2 (44+2=46 > 45).
+	w2 := CheckPolicyRTWarnings(cfg, "profile:test", "power_plans.performance", Policy{
+		Scheduler:       SchedFIFO,
+		Priority:        44,
+		CompositorBoost: boolPtr(true),
+	})
+	if !hasWarningCode(w2, WarnRTAboveRecommended) || !hasWarningCode(w2, WarnCompositorCeilingExceeded) {
+		t.Fatalf("FIFO 44 comp=true: want BOTH warnings, got %+v", w2)
+	}
+
+	// Case 3: PipeWire-like FIFO 84 + compositor_boost=false -> ONLY Warn #1, NO compositor warning.
+	w3 := CheckPolicyRTWarnings(cfg, "profile:pipewire", "general", Policy{
+		Scheduler:       SchedFIFO,
+		Priority:        84,
+		CompositorBoost: boolPtr(false),
+	})
+	if !hasWarningCode(w3, WarnRTAboveRecommended) || hasWarningCode(w3, WarnCompositorCeilingExceeded) {
+		t.Fatalf("FIFO 84 comp=false: want ONLY rt_above_recommended, got %+v", w3)
+	}
+
+	// Case 4: Low compositor ceiling (max_priority=30), FIFO 30 + comp=true -> ONLY Warn #2, NO Warn #1.
+	lowCompCfg := newDefaultGlobalConfig("")
+	lowCompCfg.Compositor.MaxPriority = 30
+	w4 := CheckPolicyRTWarnings(lowCompCfg, "profile:game", "power_plans.performance", Policy{
+		Scheduler:       SchedFIFO,
+		Priority:        30,
+		CompositorBoost: boolPtr(true),
+	})
+	if hasWarningCode(w4, WarnRTAboveRecommended) || !hasWarningCode(w4, WarnCompositorCeilingExceeded) {
+		t.Fatalf("FIFO 30 with comp max=30: want ONLY compositor_ceiling_exceeded, got %+v", w4)
+	}
+}
+
+func TestEnabledProfilesFiltersActiveProfiles(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["osu"]
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "osu.hjson"), `{
+	  name: "osu"
+	  match: { comm_regex: "^osu!$" }
+	  general: { scheduler: "OTHER", nice: -20 }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "unused.hjson"), `{
+	  name: "unused"
+	  match: { comm_regex: "^unused$" }
+	  general: { scheduler: "OTHER", nice: -10 }
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "osu" {
+		t.Fatalf("expected only osu active, got %+v", cfg.Profiles)
+	}
+	if len(cfg.AvailableProfiles) != 2 {
+		t.Fatalf("expected 2 available profiles, got %+v", cfg.AvailableProfiles)
+	}
+}
+
+func TestRTTimeLimitParsingAndGracefulFallback(t *testing.T) {
 	cases := []struct {
-		name    string
-		hjson   string
-		wantUS  uint64
-		wantErr bool
+		name     string
+		hjson    string
+		wantUS   uint64
+		wantWarn bool
 	}{
 		{name: "default_omitted", hjson: `{}`, wantUS: DefaultRTTimeLimitUS},
 		{name: "duration_10s", hjson: `{ rt_time_limit: "10s" }`, wantUS: 10_000_000},
@@ -307,8 +499,8 @@ func TestRTTimeLimitParsing(t *testing.T) {
 		{name: "zero_infinity", hjson: `{ rt_time_limit: 0 }`, wantUS: RTTimeLimitInfinity},
 		{name: "string_infinity", hjson: `{ rt_time_limit: "infinity" }`, wantUS: RTTimeLimitInfinity},
 		{name: "string_zero_infinity", hjson: `{ rt_time_limit: "0" }`, wantUS: RTTimeLimitInfinity},
-		{name: "negative_ms_rejected", hjson: `{ rt_time_limit: -1 }`, wantErr: true},
-		{name: "invalid_string_rejected", hjson: `{ rt_time_limit: "not-a-duration" }`, wantErr: true},
+		{name: "negative_ms_fallback", hjson: `{ rt_time_limit: -1 }`, wantUS: DefaultRTTimeLimitUS, wantWarn: true},
+		{name: "invalid_string_fallback", hjson: `{ rt_time_limit: "not-a-duration" }`, wantUS: DefaultRTTimeLimitUS, wantWarn: true},
 	}
 
 	for _, tc := range cases {
@@ -317,107 +509,58 @@ func TestRTTimeLimitParsing(t *testing.T) {
 			path := filepath.Join(dir, "config.hjson")
 			writeTestFile(t, path, tc.hjson)
 			cfg, err := Load(path)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error for %s, got cfg=%+v", tc.hjson, cfg)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("Load(%s): %v", tc.hjson, err)
 			}
 			if got := cfg.RTTimeLimitUS(); got != tc.wantUS {
 				t.Fatalf("RTTimeLimitUS() = %d, want %d", got, tc.wantUS)
 			}
-		})
-	}
-}
-
-func TestProtectedThreadsMinPriorityValidation(t *testing.T) {
-	dir := t.TempDir()
-	validPath := filepath.Join(dir, "valid.hjson")
-	writeTestFile(t, validPath, `{
-	  protected_threads: [
-	    { scheduler: "BATCH" }
-	    { scheduler: "FIFO", min_priority: 50 }
-	    { scheduler: "RR", min_priority: 2 }
-	    { scheduler: "FIFO", priority: 83 }
-	  ]
-	}`)
-	cfg, err := Load(validPath)
-	if err != nil {
-		t.Fatalf("Load valid protected_threads: %v", err)
-	}
-	if len(cfg.ProtectedThreads) != 4 {
-		t.Fatalf("got %d rules, want 4", len(cfg.ProtectedThreads))
-	}
-	if cfg.ProtectedThreads[1].MinPriority == nil || *cfg.ProtectedThreads[1].MinPriority != 50 {
-		t.Fatalf("rule[1] = %+v, want FIFO min_priority=50", cfg.ProtectedThreads[1])
-	}
-	if cfg.ProtectedThreads[2].MinPriority == nil || *cfg.ProtectedThreads[2].MinPriority != 2 {
-		t.Fatalf("rule[2] = %+v, want RR min_priority=2", cfg.ProtectedThreads[2])
-	}
-	if cfg.ProtectedThreads[3].Priority == nil || *cfg.ProtectedThreads[3].Priority != 83 {
-		t.Fatalf("rule[3] = %+v, want exact FIFO priority=83", cfg.ProtectedThreads[3])
-	}
-
-	invalidCases := []struct {
-		name  string
-		hjson string
-	}{
-		{
-			name:  "both_priority_and_min_priority",
-			hjson: `{ protected_threads: [{ scheduler: "FIFO", priority: 83, min_priority: 50 }] }`,
-		},
-		{
-			name:  "min_priority_on_non_rt",
-			hjson: `{ protected_threads: [{ scheduler: "BATCH", min_priority: 2 }] }`,
-		},
-		{
-			name:  "min_priority_out_of_range_low",
-			hjson: `{ protected_threads: [{ scheduler: "RR", min_priority: 0 }] }`,
-		},
-		{
-			name:  "min_priority_out_of_range_high",
-			hjson: `{ protected_threads: [{ scheduler: "FIFO", min_priority: 100 }] }`,
-		},
-	}
-	for _, tc := range invalidCases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := filepath.Join(dir, tc.name+".hjson")
-			writeTestFile(t, p, tc.hjson)
-			if _, err := Load(p); err == nil {
-				t.Fatalf("expected error for %s", tc.hjson)
+			if tc.wantWarn && !hasWarningCode(cfg.Warnings, WarnInvalidValueFallback) {
+				t.Fatalf("expected invalid_value_fallback warning for %s, got %+v", tc.hjson, cfg.Warnings)
 			}
 		})
 	}
 }
 
-func TestProfileRTDelayMSValidation(t *testing.T) {
+func TestPerProfileNativeThreadsDefaultAndOverrideAction(t *testing.T) {
 	dir := t.TempDir()
-	okPath := filepath.Join(dir, "ok.hjson")
-	writeTestFile(t, okPath, `{
-	  name: "osu"
-	  rt_delay_ms: 5000
-	  match: { comm_regex: "^osu!$" }
-	  base: { scheduler: "OTHER", nice: -20 }
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["custom-app"]
 	}`)
-	prof, err := LoadProfileFile(okPath)
+	// Standalone user profile that omits `threads` -> inherits DefaultNativeThreads()!
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "custom-app.hjson"), `{
+	  match: { comm_regex: "^myapp$" }
+	  general: { scheduler: "OTHER", nice: -15 }
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
 	if err != nil {
-		t.Fatalf("LoadProfileFile valid rt_delay_ms: %v", err)
+		t.Fatalf("Load: %v", err)
 	}
-	if prof.RTDelayMS != 5000 {
-		t.Fatalf("RTDelayMS = %d, want 5000", prof.RTDelayMS)
+	prof := cfg.Profiles[0]
+	if len(prof.Threads) != 3 || prof.FieldSources["threads"] != "builtin" {
+		t.Fatalf("expected builtin 3 native thread rules, got %+v (src=%s)", prof.Threads, prof.FieldSources["threads"])
 	}
 
-	badPath := filepath.Join(dir, "bad.hjson")
-	writeTestFile(t, badPath, `{
-	  name: "osu"
-	  rt_delay_ms: -100
-	  match: { comm_regex: "^osu!$" }
-	  base: { scheduler: "OTHER", nice: -20 }
+	// Now user explicitly overrides native RR rule with a policy (action inferred as "apply").
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "custom-app.hjson"), `{
+	  match: { comm_regex: "^myapp$" }
+	  general: { scheduler: "OTHER", nice: -15 }
+	  threads: [
+	    {
+	      category: "native"
+	      label: "Custom audio override"
+	      match: { scheduler: "RR", min_priority: 2 }
+	      policy: { scheduler: "FIFO", priority: 5 }
+	    }
+	  ]
 	}`)
-	if _, err := LoadProfileFile(badPath); err == nil {
-		t.Fatal("expected error for negative rt_delay_ms")
+	cfg2, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load custom threads: %v", err)
+	}
+	tr := cfg2.Profiles[0].Threads
+	if len(tr) != 1 || tr[0].EffectiveAction() != ThreadActionApply || tr[0].Policy == nil || tr[0].Policy.Scheduler != SchedFIFO || tr[0].Policy.Priority != 5 {
+		t.Fatalf("unexpected overridden native thread rule: %+v", tr)
 	}
 }

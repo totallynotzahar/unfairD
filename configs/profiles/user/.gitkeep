@@ -1,0 +1,3 @@
+# Put your partial profile overrides (e.g. osu.hjson) or brand-new custom profiles here.
+# Any field omitted or set to "default" inherits from ../defaults/<name>.hjson.
+# Remember to list active profile names in /etc/unfaird/config.hjson -> enabled_profiles.

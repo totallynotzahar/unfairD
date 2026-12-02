@@ -362,13 +362,15 @@ func (p *fakePowerSource) Run(ctx context.Context, out chan<- string) error {
 func loadTestConfig(t *testing.T) *config.GlobalConfig {
 	t.Helper()
 	dir := t.TempDir()
-	profDir := filepath.Join(dir, "profiles.d")
+	profDir := filepath.Join(dir, "profiles", "defaults")
 	if err := os.MkdirAll(profDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	rootCfg := `{
-  profiles_dir: "./profiles.d"
+  profiles_defaults_dir: "./profiles/defaults"
+  profiles_user_dir: "./profiles/user"
+  enabled_profiles: ["osu", "vpn"]
   compositor: {
     enabled: true
     scheduler: "RR"
@@ -376,15 +378,6 @@ func loadTestConfig(t *testing.T) *config.GlobalConfig {
     xwayland_step: 3
     max_priority: 45
   }
-  global_caps: [
-    {
-      when: { power_profile: ["balanced", "power-saver", "unknown"] }
-      cap: { scheduler: "OTHER", nice: -10 }
-      force_affinity: "all"
-      disable_compositor_boost: true
-      reason: "no RT outside performance"
-    }
-  ]
 }`
 	osuProf := `{
   name: "osu"
@@ -396,11 +389,18 @@ func loadTestConfig(t *testing.T) *config.GlobalConfig {
   match: {
     comm_regex: "^osu!$"
   }
-  base: {
-    scheduler: "FIFO"
-    priority: 1
-    affinity: "p_cores_phys"
-    compositor_boost: true
+  general: {
+    scheduler: "OTHER"
+    nice: -10
+    affinity: "all"
+  }
+  power_plans: {
+    performance: {
+      scheduler: "FIFO"
+      priority: 1
+      affinity: "p_cores_phys"
+      compositor_boost: true
+    }
   }
 }`
 	vpnProf := `{
@@ -411,7 +411,7 @@ func loadTestConfig(t *testing.T) *config.GlobalConfig {
   match: {
     comm_regex: "^sing-box$"
   }
-  base: {
+  general: {
     scheduler: "OTHER"
     nice: -10
     affinity: "all"
@@ -504,7 +504,7 @@ func TestLiveHotSwap_BalancedPerformanceBalanced_StrictOrder(t *testing.T) {
 	seedWaylandCompositor(sys)
 	seedOsu(sys)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()
@@ -647,7 +647,7 @@ func TestGracefulShutdown_RevertsRTBeforeCompositorRestore(t *testing.T) {
 	seedWaylandCompositor(sys)
 	seedOsu(sys)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()
@@ -737,7 +737,7 @@ func TestAuxThreadExit_DoesNotKillWorker_MainExitRestoresAll(t *testing.T) {
 		},
 	)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()
@@ -827,7 +827,7 @@ func TestENOBUFS_ResyncDiscoversMissedProcess(t *testing.T) {
 	sys := newFakeSystem(topo.All)
 	seedWaylandCompositor(sys)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()
@@ -886,13 +886,15 @@ func TestENOBUFS_ResyncDiscoversMissedProcess(t *testing.T) {
 func loadWarmupTestConfig(t *testing.T, rtDelayMS int) *config.GlobalConfig {
 	t.Helper()
 	dir := t.TempDir()
-	profDir := filepath.Join(dir, "profiles.d")
+	profDir := filepath.Join(dir, "profiles", "defaults")
 	if err := os.MkdirAll(profDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	rootCfg := `{
-  profiles_dir: "./profiles.d"
+  profiles_defaults_dir: "./profiles/defaults"
+  profiles_user_dir: "./profiles/user"
+  enabled_profiles: ["osu", "vpn"]
   compositor: {
     enabled: true
     scheduler: "RR"
@@ -900,15 +902,6 @@ func loadWarmupTestConfig(t *testing.T, rtDelayMS int) *config.GlobalConfig {
     xwayland_step: 3
     max_priority: 45
   }
-  global_caps: [
-    {
-      when: { power_profile: ["balanced", "power-saver", "unknown"] }
-      cap: { scheduler: "OTHER", nice: -20 }
-      force_affinity: "all"
-      disable_compositor_boost: true
-      reason: "no RT outside performance"
-    }
-  ]
 }`
 	osuProf := fmt.Sprintf(`{
   name: "osu"
@@ -919,23 +912,19 @@ func loadWarmupTestConfig(t *testing.T, rtDelayMS int) *config.GlobalConfig {
   resync_ms: 2000
   rt_delay_ms: %d
   match: { comm_regex: "^osu!$" }
-  base: {
+  general: {
     scheduler: "OTHER"
     nice: -20
     affinity: "all"
   }
-  overrides: [
-    {
-      when: { power_profile: ["performance"] }
-      policy: {
-        scheduler: "FIFO"
-        priority: 1
-        affinity: "p_cores_phys"
-        compositor_boost: true
-      }
-      reason: "performance RT mode"
+  power_plans: {
+    performance: {
+      scheduler: "FIFO"
+      priority: 1
+      affinity: "p_cores_phys"
+      compositor_boost: true
     }
-  ]
+  }
 }`, rtDelayMS)
 	vpnProf := `{
   name: "vpn"
@@ -943,7 +932,7 @@ func loadWarmupTestConfig(t *testing.T, rtDelayMS int) *config.GlobalConfig {
   tags: ["vpn"]
   worker_mode: "oneshot"
   match: { comm_regex: "^sing-box$" }
-  base: { scheduler: "OTHER", nice: -15, affinity: "all" }
+  general: { scheduler: "OTHER", nice: -15, affinity: "all" }
   overrides: [
     {
       when: { active_tags_any: ["game"] }
@@ -982,7 +971,7 @@ func TestRTWarmup_ExecHoldsInOtherThenPromotesStrictlyInOrder(t *testing.T) {
 		},
 	)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()
@@ -1111,7 +1100,7 @@ func TestRTWarmup_SwitchToBalancedDuringWarmupStaysNonRT(t *testing.T) {
 	sys := newFakeSystem(topo.All)
 	seedWaylandCompositor(sys)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()
@@ -1176,7 +1165,7 @@ func TestRTWarmup_ColdStartSkipsDelayForAlreadyRunningOldProcess(t *testing.T) {
 	// osu! has already been running for 120s (> 60s rt_delay_ms).
 	sys.setProcessAge(500, 120*time.Second)
 
-	enf := enforcer.New(sys, sys, cfg.ProtectedThreads)
+	enf := enforcer.New(sys, sys)
 	enf.SetSelfPID(99999)
 	comp := compositor.NewManager(cfg.Compositor, sys, enf)
 	procSrc := newFakeProcSource()

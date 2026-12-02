@@ -140,7 +140,7 @@ func TestWorker_RollingForkDebounceAndAckBarrier(t *testing.T) {
 		proc:       mp,
 		affinities: map[int][]int{500: {0, 1, 2, 3}},
 	}
-	enf := enforcer.New(mp, ms, config.DefaultProtectedThreads())
+	enf := enforcer.New(mp, ms)
 	enf.SetSelfPID(99999)
 
 	topo := &topology.Topology{

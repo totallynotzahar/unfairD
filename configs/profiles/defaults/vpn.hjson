@@ -1,0 +1,62 @@
+# Recommended default profile for VPN tunnel daemons (sing-box / xray)
+# Package-managed template — do not edit directly; override individual fields in ../user/vpn.hjson.
+#
+# Oneshot worker: NICE -15 normally, automatically capped to NICE -10 while any
+# "game" or "streaming" workload is active, and -5 in power-saver.
+{
+  name: "vpn"
+  description: "VPN tunnel daemons (sing-box / xray)"
+  priority_order: 40
+  tags: ["vpn", "network"]
+  worker_mode: "oneshot"
+
+  match: {
+    comm_regex: "^(sing-box|xray)$"
+  }
+
+  threads: [
+    {
+      category: "native"
+      label: "PipeWire / JACK / high-prio RT audio"
+      match: { scheduler: "FIFO", min_priority: 50 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Native RR audio / rtkit threads"
+      match: { scheduler: "RR", min_priority: 2 }
+      action: "protect"
+    }
+    {
+      category: "native"
+      label: "Shader compilers / disk I/O workers"
+      match: { scheduler: "BATCH" }
+      action: "protect"
+    }
+  ]
+
+  general: {
+    scheduler: "OTHER"
+    nice: -15
+    affinity: "all"
+  }
+
+  power_plans: {
+    power-saver: {
+      nice: -5
+    }
+  }
+
+  overrides: [
+    {
+      when: {
+        active_tags_any: ["game", "streaming"]
+      }
+      cap: {
+        scheduler: "OTHER"
+        nice: -10
+      }
+      reason: "cap VPN nice to -10 while game or streaming workload is active"
+    }
+  ]
+}

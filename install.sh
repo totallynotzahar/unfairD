@@ -233,20 +233,16 @@ echo "==> Provisioning system user/group 'unfaird' and /run/unfaird"
 run_tty sudo systemd-sysusers
 run_tty sudo systemd-tmpfiles --create
 
-echo "==> Installing default HJSON configuration (preserving existing files)"
-run_tty sudo install -d -m755 /etc/unfaird /etc/unfaird/profiles.d
+echo "==> Installing HJSON configuration (updating defaults/, preserving config.hjson and user/)"
+run_tty sudo install -d -m755 /etc/unfaird /etc/unfaird/profiles /etc/unfaird/profiles/defaults /etc/unfaird/profiles/user
 if [ ! -f /etc/unfaird/config.hjson ]; then
   run_tty sudo install -Dm644 "${SRC_DIR}/configs/config.hjson" /etc/unfaird/config.hjson
 else
   echo "    keeping existing /etc/unfaird/config.hjson"
 fi
-for prof in "${SRC_DIR}/configs/profiles.d/"*.hjson; do
+for prof in "${SRC_DIR}/configs/profiles/defaults/"*.hjson; do
   base="$(basename -- "${prof}")"
-  if [ ! -f "/etc/unfaird/profiles.d/${base}" ]; then
-    run_tty sudo install -Dm644 "${prof}" "/etc/unfaird/profiles.d/${base}"
-  else
-    echo "    keeping existing /etc/unfaird/profiles.d/${base}"
-  fi
+  run_tty sudo install -Dm644 "${prof}" "/etc/unfaird/profiles/defaults/${base}"
 done
 
 if [ "${NO_ENABLE}" -eq 1 ]; then

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,8 @@ func main() {
 		err = runTopology(args)
 	case "dry-run":
 		err = runDryRun(args)
+	case "profile":
+		err = runProfile(args)
 	case "ananicy":
 		err = runAnanicy(args)
 	case "daemon":
@@ -83,6 +86,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "Standalone commands (no daemon required):")
 	fmt.Fprintln(os.Stderr, "  topology   Inspect sysfs CPU topology and semantic core roles")
 	fmt.Fprintln(os.Stderr, "  dry-run    Evaluate config against live /proc without modifying any process")
+	fmt.Fprintln(os.Stderr, "  profile    Inspect merged profiles and defaults/user sources (list | show <name>)")
 	fmt.Fprintln(os.Stderr, "  ananicy    Manage automatic ananicy-cpp overrides (preview | sync | clean)")
 	fmt.Fprintln(os.Stderr, "  version    Print unfaird version")
 	fmt.Fprintln(os.Stderr, "")
@@ -143,8 +147,12 @@ func runDryRun(args []string) error {
 
 	activePower := strings.TrimSpace(*powerProf)
 	if activePower == "" {
-		quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-		activePower = sensors.NewDBusPowerSensor(quiet).CurrentProfile()
+		if cfg.Sensors.PowerProfiles.IsEnabled() {
+			quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+			activePower = sensors.NewDBusPowerSensor(quiet).CurrentProfile()
+		} else {
+			activePower = "disabled"
+		}
 	}
 
 	report, err := dispatcher.DryRun(cfg, procfs.NewLinuxReader(), activePower, os.Getpid())
@@ -155,12 +163,13 @@ func runDryRun(args []string) error {
 		return printJSON(report)
 	}
 
-	fmt.Printf("Config           : %s (%d profiles loaded)\n", cfg.ConfigPath, len(cfg.Profiles))
-	fmt.Printf("Power profile    : %s\n", report.PowerProfile)
+	fmt.Printf("Config           : %s (%d profiles active)\n", cfg.ConfigPath, len(cfg.Profiles))
+	fmt.Printf("Power profile    : %s (sensor_enabled=%v)\n", report.PowerProfile, report.PowerProfilesEnabled)
 	fmt.Printf("Compositor stack : %s\n", report.CompositorStack)
 	fmt.Printf("Active tags      : %s\n", formatListOrNone(report.ActiveTags))
 	fmt.Printf("Desired max RT   : %d\n", report.DesiredMaxRT)
 	fmt.Printf("Matched procs    : %d\n", len(report.Entries))
+	printWarnings(report.Warnings)
 
 	for _, entry := range report.Entries {
 		fmt.Printf("\n  PID %-6d %-16s profile=%-12s mode=%-7s -> %s (comp_boost=%v)\n",
@@ -347,10 +356,11 @@ func (h *daemonIPCHandler) Reload(ctx context.Context, configPath string) (ipc.R
 	h.cfgPath = path
 	h.mu.Unlock()
 
-	h.logger.Info("daemon: configuration reloaded", "path", path, "profiles", len(newCfg.Profiles))
+	h.logger.Info("daemon: configuration reloaded", "path", path, "profiles", len(newCfg.Profiles), "warnings", len(newCfg.Warnings))
 	return ipc.ReloadResult{
 		ConfigPath:     path,
 		ProfilesLoaded: len(newCfg.Profiles),
+		Warnings:       newCfg.Warnings,
 	}, nil
 }
 
@@ -363,13 +373,18 @@ func (h *daemonIPCHandler) Override(ctx context.Context, target string, pol *con
 		cp := *pol
 		applied = &cp
 	}
+	warns := h.disp.CheckManualOverrideWarnings(ctx, target, applied)
+	for _, w := range warns {
+		h.logger.Warn("manual override warning", "code", w.Code, "target", target, "message", w.Message)
+	}
 	if err := h.disp.SetManualOverride(ctx, target, applied); err != nil {
 		return ipc.OverrideResult{}, err
 	}
 	return ipc.OverrideResult{
-		Target:  target,
-		Cleared: clear,
-		Policy:  applied,
+		Target:   target,
+		Cleared:  clear,
+		Policy:   applied,
+		Warnings: warns,
 	}, nil
 }
 
@@ -417,7 +432,7 @@ func runDaemon(args []string) error {
 	)
 
 	proc := procfs.NewLinuxReader()
-	enf := enforcer.New(proc, enforcer.NewLinuxSyscalls(), cfg.ProtectedThreads)
+	enf := enforcer.New(proc, enforcer.NewLinuxSyscalls())
 	enf.SetRTTimeLimitUS(cfg.RTTimeLimitUS())
 	comp := compositor.NewManager(cfg.Compositor, proc, enf)
 	netlinkSensor := sensors.NewNetlinkProcSensor()
@@ -544,7 +559,7 @@ func runStatus(args []string) error {
 		return printJSON(st)
 	}
 
-	fmt.Printf("Power profile    : %s\n", st.PowerProfile)
+	fmt.Printf("Power profile    : %s (sensor_enabled=%v)\n", st.PowerProfile, st.PowerProfilesEnabled)
 	fmt.Printf("Compositor stack : %s (boosted=%v, maxRT=%d, compPrio=%d, xwayPrio=%d, tids=%d)\n",
 		st.CompositorStack,
 		st.Compositor.Boosted,
@@ -572,6 +587,7 @@ func runStatus(args []string) error {
 			w.LastResult.SkippedProtected,
 		)
 	}
+	printWarnings(st.Warnings)
 	return nil
 }
 
@@ -653,6 +669,7 @@ func runReload(args []string) error {
 		return printJSON(res)
 	}
 	fmt.Printf("Reloaded %s (%d profiles active)\n", res.ConfigPath, res.ProfilesLoaded)
+	printWarnings(res.Warnings)
 	return nil
 }
 
@@ -736,6 +753,7 @@ func runOverride(args []string) error {
 		fmt.Printf("Cleared manual override for %s\n", res.Target)
 	} else {
 		fmt.Printf("Applied manual override for %s: %s\n", res.Target, res.Policy.String())
+		printWarnings(res.Warnings)
 	}
 	return nil
 }
@@ -759,6 +777,178 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func runProfile(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: unfaird profile <list|show> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("profile list", flag.ContinueOnError)
+		cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+		asJSON := fs.Bool("json", false, "output profile list as JSON")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(cfg.AvailableProfiles)
+		}
+		fmt.Printf("Config   : %s\n", cfg.ConfigPath)
+		fmt.Printf("Profiles : %d available (%d enabled)\n", len(cfg.AvailableProfiles), len(cfg.Profiles))
+		for _, p := range cfg.AvailableProfiles {
+			state := "disabled"
+			if p.Enabled {
+				state = "enabled"
+			}
+			src := "default"
+			if p.HasDefault && p.HasUser {
+				src = "default+user"
+			} else if p.HasUser {
+				src = "user"
+			}
+			if p.Description != "" {
+				fmt.Printf("  %-14s [%-8s] (%-12s)  %s\n", p.Name, state, src, p.Description)
+			} else {
+				fmt.Printf("  %-14s [%-8s] (%-12s)\n", p.Name, state, src)
+			}
+		}
+		printWarnings(cfg.Warnings)
+		return nil
+
+	case "show":
+		fs := flag.NewFlagSet("profile show", flag.ContinueOnError)
+		cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+		asJSON := fs.Bool("json", false, "output merged profile as JSON")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: unfaird profile show [--config ...] [--json] <profile_name>")
+		}
+		name := fs.Arg(0)
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		prof, err := config.LoadProfileByName(cfg, name)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(prof)
+		}
+		fmt.Printf("Profile       : %s\n", prof.Name)
+		if prof.Description != "" {
+			fmt.Printf("Description   : %s\n", prof.Description)
+		}
+		fmt.Printf("Default file  : %s\n", emptyOrNone(prof.DefaultFile))
+		fmt.Printf("User override : %s\n", emptyOrNone(prof.UserFile))
+		fmt.Printf("Worker mode   : %s (debounce=%dms, resync=%dms, rt_delay=%dms)\n",
+			prof.WorkerMode, prof.DebounceMS, prof.ResyncMS, prof.RTDelayMS)
+		fmt.Printf("Tags          : %s\n", formatListOrNone(prof.Tags))
+		fmt.Printf("General       : %s\n", prof.General.String())
+		fmt.Printf("Power plans   :\n")
+		printPlanLine("power-saver", prof.PowerPlans.PowerSaver)
+		printPlanLine("balanced", prof.PowerPlans.Balanced)
+		printPlanLine("performance", prof.PowerPlans.Performance)
+		fmt.Printf("Threads (%d)  :\n", len(prof.Threads))
+		for i, tr := range prof.Threads {
+			label := tr.Label
+			if label == "" {
+				label = fmt.Sprintf("rule#%d", i)
+			}
+			extra := ""
+			if tr.EffectiveAction() == config.ThreadActionApply && tr.Policy != nil {
+				extra = " -> " + tr.Policy.String()
+			}
+			fmt.Printf("  [%s] %-7s %s (%s)%s\n", tr.EffectiveCategory(), tr.EffectiveAction(), label, formatThreadMatch(tr.Match), extra)
+		}
+		if len(prof.FieldSources) > 0 {
+			keys := make([]string, 0, len(prof.FieldSources))
+			for k := range prof.FieldSources {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			fmt.Printf("Field sources :\n")
+			for _, k := range keys {
+				fmt.Printf("  %-32s : %s\n", k, prof.FieldSources[k])
+			}
+		}
+		printWarnings(prof.Warnings)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown profile subcommand %q (expected list or show)", sub)
+	}
+}
+
+func printPlanLine(plan string, p *config.Policy) {
+	if p == nil {
+		fmt.Printf("  %-12s : (inherits general)\n", plan)
+		return
+	}
+	var parts []string
+	if p.Scheduler != "" {
+		parts = append(parts, string(p.Scheduler))
+	}
+	if p.Priority != 0 {
+		parts = append(parts, fmt.Sprintf("prio=%d", p.Priority))
+	}
+	if p.Nice != nil {
+		parts = append(parts, fmt.Sprintf("nice=%d", *p.Nice))
+	}
+	if p.Affinity != "" {
+		parts = append(parts, fmt.Sprintf("affinity=%s", p.Affinity))
+	}
+	if p.CompositorBoost != nil {
+		parts = append(parts, fmt.Sprintf("comp_boost=%v", *p.CompositorBoost))
+	}
+	fmt.Printf("  %-12s : %s\n", plan, strings.Join(parts, " "))
+}
+
+func formatThreadMatch(m config.ThreadMatch) string {
+	var parts []string
+	if m.Scheduler != "" {
+		parts = append(parts, string(m.Scheduler))
+	}
+	if m.Priority != nil {
+		parts = append(parts, fmt.Sprintf("prio=%d", *m.Priority))
+	}
+	if m.MinPriority != nil {
+		parts = append(parts, fmt.Sprintf("prio>=%d", *m.MinPriority))
+	}
+	if m.Nice != nil {
+		parts = append(parts, fmt.Sprintf("nice=%d", *m.Nice))
+	}
+	if m.CommRegex != "" {
+		parts = append(parts, fmt.Sprintf("comm~%q", m.CommRegex))
+	}
+	return strings.Join(parts, " ")
+}
+
+func emptyOrNone(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "none"
+	}
+	return s
+}
+
+func printWarnings(warnings []config.ConfigWarning) {
+	if len(warnings) == 0 {
+		return
+	}
+	fmt.Printf("\nWarnings (%d):\n", len(warnings))
+	for _, w := range warnings {
+		fmt.Printf("  WARN %s\n", w.String())
+	}
 }
 
 func formatListOrNone(items []string) string {

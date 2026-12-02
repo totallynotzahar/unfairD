@@ -11,12 +11,13 @@ import (
 // EnvContext is the snapshot of current system facts used to resolve contracts.
 type EnvContext struct {
 	PowerProfile    string
+	ForcePowerPlan  bool // True when CLI explicitly overrides --power-profile in dry-run.
 	ActiveTags      map[string]struct{}
 	CompositorStack string // "wayland", "x11", or "none"
 	ManualOverride  *Policy
 }
 
-// ReasonStep records one step of the Base -> Context Overrides -> Global Caps pipeline.
+// ReasonStep records one step of the General -> Power Plan -> Context Overrides pipeline.
 type ReasonStep struct {
 	Stage   string `json:"stage"`
 	Summary string `json:"summary"`
@@ -34,6 +35,8 @@ type Contract struct {
 	WorkerMode      WorkerMode    `json:"worker_mode"`
 	DebounceMS      int           `json:"debounce_ms"`
 	ResyncMS        int           `json:"resync_ms"`
+	Threads         []ThreadRule  `json:"threads,omitempty"`
+	RestoreNative   bool          `json:"-"`
 	Trace           []ReasonStep  `json:"trace"`
 }
 
@@ -54,13 +57,15 @@ func (c Contract) Policy() Policy {
 	}
 }
 
-// EqualTarget reports whether two contracts enforce the exact same OS-level parameters.
+// EqualTarget reports whether two contracts enforce the exact same OS-level parameters
+// (including per-profile thread rules).
 func (c Contract) EqualTarget(other Contract) bool {
 	return c.Scheduler == other.Scheduler &&
 		c.Priority == other.Priority &&
 		c.Nice == other.Nice &&
 		c.Affinity == other.Affinity &&
-		c.CompositorBoost == other.CompositorBoost
+		c.CompositorBoost == other.CompositorBoost &&
+		EqualThreadRules(c.Threads, other.Threads)
 }
 
 // IsRTWarmup reports whether this contract is currently deferred by an rt_delay_ms warm-up window.
@@ -132,39 +137,81 @@ func (cond Condition) Specificity() int {
 	return score
 }
 
-// Resolve computes the effective Contract for a matched Profile under EnvContext
-// via the 3-layer pipeline: Base -> Context Overrides -> Global Caps (+ optional manual override).
+// Resolve computes the effective Contract for a matched Profile under EnvContext via:
+//
+//	General -> Power Plan Override (when sensors.power_profiles.enabled) -> Context Overrides -> Manual CLI Override
+//
+// Global caps have been intentionally removed (ADR): every application profile owns its
+// general baseline and per-power-plan overrides directly.
 func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
-	affinity := prof.Base.Affinity
+	sched := prof.General.Scheduler
+	if sched == "" {
+		sched = SchedOther
+	}
+	affinity := prof.General.Affinity
 	if affinity == "" {
 		affinity = topology.RoleAll
 	}
-	compBoost := prof.Base.Scheduler.IsRT()
-	if prof.Base.CompositorBoost != nil {
-		compBoost = *prof.Base.CompositorBoost
+	compBoost := sched.IsRT()
+	if prof.General.CompositorBoost != nil {
+		compBoost = *prof.General.CompositorBoost
+	}
+
+	threadsCopy := make([]ThreadRule, len(prof.Threads))
+	for i := range prof.Threads {
+		threadsCopy[i] = prof.Threads[i].Clone()
 	}
 
 	contract := Contract{
 		ProfileName:     prof.Name,
-		Scheduler:       prof.Base.Scheduler,
-		Priority:        prof.Base.Priority,
-		Nice:            prof.Base.NiceValue(),
+		Scheduler:       sched,
+		Priority:        prof.General.Priority,
+		Nice:            prof.General.NiceValue(),
 		Affinity:        affinity,
 		CompositorBoost: compBoost,
 		WorkerMode:      prof.WorkerMode,
 		DebounceMS:      prof.DebounceMS,
 		ResyncMS:        prof.ResyncMS,
+		Threads:         threadsCopy,
 	}
 	contract.Trace = append(contract.Trace, ReasonStep{
-		Stage:   "base",
+		Stage:   "general",
 		Summary: contract.Policy().String(),
-		Reason:  fmt.Sprintf("profile %s base policy", prof.Name),
+		Reason:  fmt.Sprintf("profile %s general policy", prof.Name),
 	})
 
-	// Layer 2: Context Overrides (sorted stably from least specific to most specific).
+	// Layer 2: Power Plan Override (applied only when power_profiles sensor is enabled or forced in dry-run).
+	powerEnabled := true
+	if cfg != nil {
+		powerEnabled = cfg.Sensors.PowerProfiles.IsEnabled()
+	}
+	if powerEnabled || env.ForcePowerPlan {
+		if patch := prof.PowerPlans.ForPlan(env.PowerProfile); patch != nil {
+			before := contract.Policy().String()
+			applyPolicyPatch(&contract, *patch)
+			contract.Trace = append(contract.Trace, ReasonStep{
+				Stage:   "power_plan",
+				Summary: fmt.Sprintf("%s -> %s", before, contract.Policy().String()),
+				Reason:  fmt.Sprintf("power_plans.%s", strings.ToLower(strings.TrimSpace(env.PowerProfile))),
+			})
+		}
+	} else {
+		contract.Trace = append(contract.Trace, ReasonStep{
+			Stage:   "power_plan",
+			Summary: "skipped (using general)",
+			Reason:  "sensors.power_profiles.enabled is false",
+		})
+	}
+
+	// Layer 3: Context Overrides (sorted stably from least specific to most specific).
+	// When power_profiles sensor is disabled, overrides conditioned on power_profile do not match.
+	evalEnv := env
+	if !powerEnabled && !env.ForcePowerPlan {
+		evalEnv.PowerProfile = "disabled"
+	}
 	var matchedOverrides []OverrideRule
 	for _, ov := range prof.Overrides {
-		if ov.When.Matches(env) {
+		if ov.When.Matches(evalEnv) {
 			matchedOverrides = append(matchedOverrides, ov)
 		}
 	}
@@ -190,20 +237,7 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 		}
 	}
 
-	// Layer 3: Global Caps (strictest cap always wins; never elevates weaker policies).
-	if cfg != nil {
-		for _, gc := range cfg.GlobalCaps {
-			if !gc.When.Matches(env) {
-				continue
-			}
-			if len(gc.TargetTagsAny) > 0 && !profileHasAnyTag(prof, gc.TargetTagsAny) {
-				continue
-			}
-			applyCap(&contract, gc.Cap, gc.ForceAffinity, gc.DisableCompositorBoost, "global_cap", gc.Reason)
-		}
-	}
-
-	// Optional manual CLI override (explicit user intent overrides automatic caps).
+	// Layer 4: Optional manual CLI override (explicit user intent).
 	if env.ManualOverride != nil {
 		before := contract.Policy().String()
 		applyPolicyPatch(&contract, *env.ManualOverride)
@@ -242,8 +276,13 @@ func applyPolicyPatch(c *Contract, patch Policy) {
 				c.CompositorBoost = false
 			}
 		}
-	} else if patch.Nice != nil && !c.Scheduler.IsRT() {
-		c.Nice = *patch.Nice
+	} else {
+		if patch.Priority != 0 && c.Scheduler.IsRT() {
+			c.Priority = patch.Priority
+		}
+		if patch.Nice != nil && !c.Scheduler.IsRT() {
+			c.Nice = *patch.Nice
+		}
 	}
 
 	if patch.Affinity != "" {
@@ -254,22 +293,21 @@ func applyPolicyPatch(c *Contract, patch Policy) {
 	}
 }
 
-func applyCap(c *Contract, capPol *Policy, forceAffinity topology.Role, disableCompBoost bool, stage, reason string) {
+func applyCap(c *Contract, capPolicy *Policy, forceAffinity topology.Role, disableCompBoost bool, stage, reason string) {
 	before := c.Policy().String()
 	changed := false
 
-	if capPol != nil {
-		curRank := c.Policy().Rank()
-		capRank := capPol.Rank()
-		// A cap NEVER raises a weaker policy; only lowers if current rank exceeds cap rank.
-		if curRank > capRank {
-			c.Scheduler = capPol.Scheduler
-			if capPol.Scheduler.IsRT() {
-				c.Priority = capPol.Priority
+	if capPolicy != nil {
+		curPolicy := c.Policy()
+		// A cap NEVER elevates a weaker policy; it only clamps when current rank > cap rank.
+		if curPolicy.Rank() > capPolicy.Rank() {
+			c.Scheduler = capPolicy.Scheduler
+			if capPolicy.Scheduler.IsRT() {
+				c.Priority = capPolicy.Priority
 				c.Nice = 0
 			} else {
 				c.Priority = 0
-				c.Nice = capPol.NiceValue()
+				c.Nice = capPolicy.NiceValue()
 				c.CompositorBoost = false
 			}
 			changed = true
@@ -277,11 +315,8 @@ func applyCap(c *Contract, capPol *Policy, forceAffinity topology.Role, disableC
 	}
 
 	if forceAffinity != "" && c.Affinity != forceAffinity {
-		// Prefer preserving "all" if already forced to all by another cap.
-		if c.Affinity != topology.RoleAll || forceAffinity == topology.RoleAll {
-			c.Affinity = forceAffinity
-			changed = true
-		}
+		c.Affinity = forceAffinity
+		changed = true
 	}
 
 	if disableCompBoost && c.CompositorBoost {
@@ -296,17 +331,6 @@ func applyCap(c *Contract, capPol *Policy, forceAffinity topology.Role, disableC
 			Reason:  reason,
 		})
 	}
-}
-
-func profileHasAnyTag(prof *Profile, tags []string) bool {
-	for _, want := range tags {
-		for _, have := range prof.Tags {
-			if strings.EqualFold(want, have) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func containsFold(list []string, target string) bool {

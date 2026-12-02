@@ -13,11 +13,6 @@ optdepends=(
 )
 backup=(
   'etc/unfaird/config.hjson'
-  'etc/unfaird/profiles.d/minecraft.hjson'
-  'etc/unfaird/profiles.d/moonlight.hjson'
-  'etc/unfaird/profiles.d/osu.hjson'
-  'etc/unfaird/profiles.d/sunshine.hjson'
-  'etc/unfaird/profiles.d/vpn.hjson'
 )
 options=('!lto' '!debug')
 install=unfaird.install
@@ -46,7 +41,8 @@ package() {
   install -Dm644 ./packaging/systemd/unfaird.tmpfiles "${pkgdir}/usr/lib/tmpfiles.d/unfaird.conf"
 
   install -Dm644 ./configs/config.hjson "${pkgdir}/etc/unfaird/config.hjson"
-  install -Dm644 ./configs/profiles.d/*.hjson -t "${pkgdir}/etc/unfaird/profiles.d/"
+  install -Dm644 ./configs/profiles/defaults/*.hjson -t "${pkgdir}/etc/unfaird/profiles/defaults/"
+  install -dm755 "${pkgdir}/etc/unfaird/profiles/user"
 
   install -Dm644 ./README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }
