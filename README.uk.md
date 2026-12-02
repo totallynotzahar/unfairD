@@ -28,29 +28,30 @@
 Замість того щоб наосліп кидати всі ~60–200 потоків `osu!` у Real-Time (або обмежуватися статичним `nice`), `unfairD` у режимі **`performance`** хірургічно розділяє процес по потоках:
 
 ```text
-  Ядерні IRQ / драйвери    FIFO 50+           (межа ядра — застосункам не рекомендовано вище 40)
-  kwin_wayland / Xorg      RR  max(RT) + 2    (автобуст СТРОГО ДО входу гри в RT -> RR 4)
-  Xwayland / kwin_x11      RR  max(RT) + 1    (строго нижче Wayland -> RR 3)
-  ├─ Sunshine (стрім)      FIFO 3  [all]      (строго вище гри, щоб кадри стріму не падали)
-  ├─ osu! input            FIFO 2  [p_cores_phys]  *osu! main, wl_event_thread, HID/libusb (<4% CPU)
-  ├─ osu! gameplay         FIFO 1  [p_cores_phys]  Draw, Update, osu!:gdrv0, ігровий Audio, alsa-pipewire
-  ├─ osu! gc               OTHER -15 [all]         .NET BGC, .NET Finalizer, Satori GC (НІКОЛИ в RT!)
-  ├─ osu! background       OTHER -5  [all]         ThreadedTaskSch, .NET JIT/TP, шейдери osu!:sh0
-  └─ protected_threads     недоторканий натив      PipeWire FIFO 83, BASS Audio RR 2, Mesa BATCH 19
+  Ядерні IRQ / драйвери      FIFO 50+           (межа ядра — застосункам не рекомендовано вище 40)
+  kwin_wayland / Xorg        RR  max(RT) + 2    (автобуст СТРОГО ДО входу гри в RT -> RR 4)
+  Xwayland (лише X11-ігри)   RR  max(RT) + 1    (строго нижче Wayland -> RR 3; потрібен лише для X11, напр. на NVIDIA)
+  ├─ osu! input              FIFO 2  [p_cores_phys]  *osu! main, wl_event_thread, HID/libusb (<4% CPU)
+  ├─ osu! gameplay           FIFO 1  [p_cores_phys]  Draw, Update, osu!:gdrv0, ігровий Audio, alsa-pipewire
+  ├─ osu! gc                 OTHER -15 [all]         .NET BGC, .NET Finalizer, Satori GC (НІКОЛИ в RT!)
+  ├─ osu! background         OTHER -5  [all]         ThreadedTaskSch, .NET JIT/TP, шейдери osu!:sh0
+  └─ protected_threads       недоторканий натив      PipeWire FIFO 83, BASS Audio RR 2, Mesa BATCH 19
 ```
 
-### Живий вимір (166 с геймплею + спам `F2` по випадкових картах, 224 унікальних TID)
+### Реальний вимір: чистий Stock Linux (без `unfairD`) vs з `unfairD`
 
-Знято з частотою 10 Гц під час гри в `osu!lazer` та активного перебору карт клавішею `F2` на **Intel Core 5 210H** (`performance`, KDE Plasma Wayland, `scx_lavd`):
+Знято з частотою 10 Гц під час живого геймплею `osu!lazer` + активного спаму `F2` по випадкових картах на **ASUS Vivobook S 16 (`S3607VA`) / Intel Core 5 210H** (CachyOS, KDE Plasma Wayland, `scx_lavd`, `performance`):
 
-| Потік / Група | До (`critical FF 1`, 91 с) | Після (`input FF 2 > gameplay FF 1`, 166 с + F2) | Реальний профіт |
+| Потік / Група | Stock Linux (`OTHER 0`, `0-11`, 188 с, 163 TID) | З `unfairD` (`performance`, 166 с + F2, 224 TID) | Виміряний профіт |
 | :--- | :--- | :--- | :--- |
-| **`* osu!` (головний SDL / ввід)** | `FIFO 1` · `937 vol/s` · **`2 484` витісн.** | **`FIFO 2`** · `998 vol/s` · **`2` витісн.** | Витіснення впали у **~2 250 разів** (`0.01/с`) |
-| **`wl_event_thread` (ввід Wayland)** | `FIFO 1` · `1 340 vol/s` · **`68` витісн.** | **`FIFO 2`** · `1 743 vol/s` · **`0` витісн.** | **Нуль** витіснень за 2.7 хвилини |
-| **`Draw` / `Update` / `osu!:gdrv0`** | `FIFO 1` (разом із вводом і фоном) | `FIFO 1` на чистих `p_cores_phys` | Стабільні **1000 FPS**, миттєвий відгук |
-| **`ThreadedTaskSch` / `.NET JIT` / `TP`** | Раніше лізли в `FIFO 1` на P-ядра | `OTHER -5` на `all` (**~19 с 100%-вих спайків** поза P-ядрами) | **Жодних мікрофризів** на F2 та в UI |
-| **`Satori GC Worke` (×39 динаміч.)** | Раніше лізли в `FIFO 1` | `OTHER -15` на `all` (**4.2 с CPU**, пік 50%) | Швидкий GC без захоплення ігрових ядер |
-| **`PipeWire` (`FF 83`) та `Audio` (`RR 2`)** | Захищені | Захищені (**`0` та `0` витіснень**) | Нуль тріску звуку навіть під спамом F2 |
+| **`* osu!` (головний SDL / ввід)** | `OTHER 0` · `2.57%` · **`4 395` витісн.** (`23.3/с`) | **`FIFO 2`** (`p_cores_phys`) · `2.31%` · **`2` витісн.** (`0.01/с`) | Витіснення впали у **~2 200 разів** |
+| **`wl_event_thread` (ввід Wayland)** | `OTHER 0` · `2.80%` · **`296` витісн.** (`1.6/с`) | **`FIFO 2`** (`p_cores_phys`) · `1.27%` · **`0` витісн.** | **0 витіснень** і **-55% CPU** (не злітає на E-ядра) |
+| **`Update (GameThread)` (таймінг/фізика)** | `OTHER 0` · `45.9%` · **`27 212` витісн.** (`144/с`!) | **`FIFO 1`** (`p_cores_phys`) · `40.3%` · **`4 257` витісн.** | Витіснень менше в **5.6×** і **-12% CPU** |
+| **`Draw (GameThread)` (рендер)** | `OTHER 0` · `64.7%` CPU (штовханина на HT/E-ядрах) | **`FIFO 1`** (`p_cores_phys`) · `56.1%` CPU | **-13% CPU**, стабільні **1000 FPS** |
+| **`osu!:gdrv0` (GPU-драйвер Mesa)** | `OTHER 0` · `18.9%` CPU | **`FIFO 1`** (`p_cores_phys`) · `14.8%` CPU | **-22% CPU** на чистих фізичних P-ядрах |
+| **`ThreadedTaskSch` / `.NET JIT` / `TP`** | Спільний `OTHER 0` (піки `110%` нарівні з грою) | `OTHER -5` на `all` (**~19 с `100%`-спайків F2** поза P-ядрами) | **Жодних мікрофризів** на F2 та в UI |
+| **`Satori GC Worke` (динаміч. пул)** | Спільний `OTHER 0` | `OTHER -15` на `all` (**4.2 с CPU**, пік 50%, без RT) | Швидкий GC без захоплення P-ядер |
+| **`PipeWire` (`FF 83`) та `Audio` (`RR 2`)** | Нативний RT (`0` та `0` витіснень) | Захищені (`0` та `0` витіснень) | Нативний звук 100% недоторканий |
 
 ### Живий CLI-дашборд (`unfaird watch`)
 

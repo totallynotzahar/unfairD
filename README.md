@@ -28,10 +28,9 @@
 Instead of blindly throwing all ~60–200 threads of `osu!` into Real-Time (or leaving everything to static `nice`), `unfairD` slices the process per thread in **`performance`** mode:
 
 ```text
-  Linux IRQ / Drivers      FIFO 50+           (kernel boundary — never exceeded by apps)
+  Linux IRQ / Drivers      FIFO 50+           (kernel boundary — apps recommended <= 40)
   kwin_wayland / Xorg      RR  max(RT) + 2    (auto-boosted BEFORE app enters RT -> RR 4)
-  Xwayland / kwin_x11      RR  max(RT) + 1    (strictly below Wayland -> RR 3)
-  ├─ Sunshine (streaming)  FIFO 3  [all]      (stays above the game so streams never drop frames)
+  Xwayland (X11 apps only) RR  max(RT) + 1    (strictly below Wayland -> RR 3; only needed for X11 games, e.g. NVIDIA)
   ├─ osu! input            FIFO 2  [p_cores_phys]  *osu! main, wl_event_thread, HID/libusb (<4% CPU)
   ├─ osu! gameplay         FIFO 1  [p_cores_phys]  Draw, Update, osu!:gdrv0, game Audio, alsa-pipewire
   ├─ osu! gc               OTHER -15 [all]         .NET BGC, .NET Finalizer, Satori GC (NEVER RT!)
@@ -39,18 +38,20 @@ Instead of blindly throwing all ~60–200 threads of `osu!` into Real-Time (or l
   └─ protected_threads     untouched native        PipeWire FIFO 83, BASS Audio RR 2, Mesa BATCH 19
 ```
 
-### Real-World Benchmark (166s Live Gameplay + F2 Random-Map Spam, 224 Unique TIDs)
+### Real-World Benchmark: Stock Linux vs `unfairD`
 
-Measured at 10 Hz during live `osu!lazer` gameplay + rapid `F2` beatmap-switching stress testing on **Intel Core 5 210H** (`performance`, KDE Plasma Wayland, `scx_lavd`):
+Measured at 10 Hz during live `osu!lazer` gameplay + rapid `F2` beatmap-switching stress testing on **ASUS Vivobook S 16 (`S3607VA`) / Intel Core 5 210H** (CachyOS, KDE Plasma Wayland, `scx_lavd`, `performance`):
 
-| Thread / Group | Before (`critical FF 1`, 91s) | After (`input FF 2 > gameplay FF 1`, 166s + F2 spam) | Real Impact |
+| Thread / Group | Stock Linux (`OTHER 0`, `0-11`, 188s, 163 TIDs) | With `unfairD` (`performance`, 166s + F2 spam, 224 TIDs) | Measured Impact |
 | :--- | :--- | :--- | :--- |
-| **`* osu!` (SDL / main input)** | `FIFO 1` · `937 vol/s` · **`2,484` preempts** | **`FIFO 2`** · `998 vol/s` · **`2` preempts** | **~2,250× fewer preemptions** (`0.01/s`) |
-| **`wl_event_thread` (Wayland input)** | `FIFO 1` · `1,340 vol/s` · **`68` preempts** | **`FIFO 2`** · `1,743 vol/s` · **`0` preempts** | **Zero** preemptions across 2.7 minutes |
-| **`Draw` / `Update` / `osu!:gdrv0`** | `FIFO 1` (shared with input + bg) | `FIFO 1` on clean `p_cores_phys` | Effortless **1000 FPS**, crisp feel |
-| **`ThreadedTaskSch` / `.NET JIT` / `TP`** | Previously competed on `FIFO 1` | `OTHER -5` on `all` (**~19s of 100% bursts** off P-cores) | **No micro-stutters** on F2 / UI load |
-| **`Satori GC Worke` (×39 dynamic)** | Previously competed on `FIFO 1` | `OTHER -15` on `all` (**4.2s CPU**, 50% peak) | Fast GC without stealing P-cores |
-| **`PipeWire` (`FF 83`) & `Audio` (`RR 2`)** | Protected | Protected (**`0` & `0` preempts**) | Zero audio crackles under F2 spam |
+| **`* osu!` (SDL / main input)** | `OTHER 0` · `2.57%` · **`4,395` preempts** (`23.3/s`) | **`FIFO 2`** (`p_cores_phys`) · `2.31%` · **`2` preempts** (`0.01/s`) | **~2,200× fewer preemptions** |
+| **`wl_event_thread` (Wayland input)** | `OTHER 0` · `2.80%` · **`296` preempts** (`1.6/s`) | **`FIFO 2`** (`p_cores_phys`) · `1.27%` · **`0` preempts** | **0 preemptions** & **-55% CPU** (stays on hot P-cores) |
+| **`Update (GameThread)` (timing/physics)** | `OTHER 0` · `45.9%` · **`27,212` preempts** (`144/s`!) | **`FIFO 1`** (`p_cores_phys`) · `40.3%` · **`4,257` preempts** | **~5.6× fewer preemptions** & **-12% CPU** |
+| **`Draw (GameThread)` (rendering)** | `OTHER 0` · `64.7%` CPU (SMT/E-core contention) | **`FIFO 1`** (`p_cores_phys`) · `56.1%` CPU | **-13% CPU**, effortless **1000 FPS** |
+| **`osu!:gdrv0` (Mesa GPU driver)** | `OTHER 0` · `18.9%` CPU | **`FIFO 1`** (`p_cores_phys`) · `14.8%` CPU | **-22% CPU** on uncontested P-cores |
+| **`ThreadedTaskSch` / `.NET JIT` / `TP`** | Equal `OTHER 0` (`110%` bursts competing with game) | `OTHER -5` on `all` (**~19s of `100%` F2 bursts** off P-cores) | **No micro-stutters** on F2 / UI load |
+| **`Satori GC Worke` (dynamic pool)** | Equal `OTHER 0` | `OTHER -15` on `all` (**4.2s CPU**, 50% peak, no RT) | Fast GC without stealing P-cores |
+| **`PipeWire` (`FF 83`) & `Audio` (`RR 2`)** | Native RT (`0` & `0` preempts) | Protected (`0` & `0` preempts) | Native audio 100% untouched |
 
 ### Live CLI Dashboard (`unfaird watch`)
 
