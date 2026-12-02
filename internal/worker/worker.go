@@ -270,8 +270,10 @@ func (w *Worker) apply(c config.Contract) error {
 		Priority:         c.Priority,
 		Nice:             c.Nice,
 		CPUs:             cpus,
-		RespectProtected: true, // Per-profile thread rules ALWAYS apply to regular workers.
-		ThreadRules:      c.Threads,
+		AffinityRole:     c.Affinity,
+		RespectProtected: true, // Per-profile protected_threads and thread_rules ALWAYS apply to regular workers.
+		ProtectedThreads: c.ProtectedThreads,
+		ThreadRules:      c.ThreadRules,
 		Topo:             w.topo,
 		RestoreNative:    c.RestoreNative,
 	}

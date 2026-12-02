@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/totallynotzahar/unfairD/internal/config"
@@ -48,20 +49,48 @@ type ApplyTarget struct {
 	Priority         int
 	Nice             int
 	CPUs             []int               // Empty means do not inspect or change CPU affinity.
+	AffinityRole     topology.Role       // Optional semantic role name for UI/group reporting.
 	RespectProtected bool                // True for regular workers; false for compositor/manager.
-	ThreadRules      []config.ThreadRule // Per-profile thread rules (nil for compositor/manager).
-	Topo             *topology.Topology  // Optional topology used to resolve affinity roles in ThreadRules.
+	ProtectedThreads []config.ThreadRule // Per-profile native/protected thread rules (evaluated FIRST).
+	ThreadRules      []config.ThreadRule // Per-profile custom tuned thread rules (evaluated AFTER ProtectedThreads).
+	Topo             *topology.Topology  // Optional topology used to resolve affinity roles in rules.
 	RestoreNative    bool                // When true, restores any snapshotted native threads of this PID.
+}
+
+// ThreadGroupStat summarizes how many threads fell into a specific scheduling group.
+type ThreadGroupStat struct {
+	Name   string `json:"name"`
+	Label  string `json:"label,omitempty"`
+	Kind   string `json:"kind"`   // "protected", "rule", or "default"
+	Action string `json:"action"` // "protect", "apply", or "inherit"
+	Policy string `json:"policy,omitempty"`
+	Count  int    `json:"count"`
+}
+
+// ThreadInspection captures live per-TID scheduling state and matched rule for CLI/UI inspection.
+type ThreadInspection struct {
+	TID          int              `json:"tid"`
+	Comm         string           `json:"comm"`
+	IsMain       bool             `json:"is_main,omitempty"`
+	CurrentSched config.Scheduler `json:"current_sched"`
+	CurrentPrio  int              `json:"current_prio,omitempty"`
+	CurrentNice  int              `json:"current_nice,omitempty"`
+	CurrentCPUs  []int            `json:"current_cpus,omitempty"`
+	Group        string           `json:"group"`
+	GroupKind    string           `json:"group_kind"` // "protected", "rule", or "default"
+	Action       string           `json:"action"`     // "protect", "apply", or "inherit"
+	TargetPolicy string           `json:"target_policy,omitempty"`
 }
 
 // ApplyResult summarizes what Strict Delta-Check changed for a process.
 type ApplyResult struct {
-	TotalThreads     int
-	UpdatedThreads   int
-	SkippedProtected int
-	SkippedUnchanged int
-	VanishedThreads  int
-	FirstErr         error
+	TotalThreads     int               `json:"total_threads"`
+	UpdatedThreads   int               `json:"updated_threads"`
+	SkippedProtected int               `json:"skipped_protected"`
+	SkippedUnchanged int               `json:"skipped_unchanged"`
+	VanishedThreads  int               `json:"vanished_threads"`
+	Groups           []ThreadGroupStat `json:"groups,omitempty"`
+	FirstErr         error             `json:"-"`
 }
 
 // Enforcer applies scheduling policies, CPU affinity, per-profile thread rules,
@@ -131,38 +160,54 @@ func (e *Enforcer) HasSavedNative(pid int) bool {
 	return false
 }
 
-// MatchThreadRule returns the first matching ThreadRule in rules (evaluated top-to-bottom), if any.
-func MatchThreadRule(rules []config.ThreadRule, st procfs.ThreadStat) (config.ThreadRule, bool) {
+// MatchThreadRule returns the first matching enabled ThreadRule in rules (evaluated top-to-bottom), if any.
+func MatchThreadRule(rules []config.ThreadRule, pid int, st procfs.ThreadStat) (config.ThreadRule, bool) {
+	isMain := pid > 0 && st.TID == pid
 	for _, rule := range rules {
-		if rule.Match.Scheduler != "" && st.Scheduler != rule.Match.Scheduler {
+		if !rule.IsEnabled() {
 			continue
 		}
-		if rule.Match.Priority != nil && st.RTPriority != *rule.Match.Priority {
-			continue
+		matchers := rule.Matchers()
+		for _, m := range matchers {
+			if matchSingleThreadCriteria(m, isMain, st) {
+				return rule, true
+			}
 		}
-		if rule.Match.MinPriority != nil && st.RTPriority < *rule.Match.MinPriority {
-			continue
-		}
-		if rule.Match.Nice != nil && st.Nice != *rule.Match.Nice {
-			continue
-		}
-		if rule.Match.CommRegex != "" && !rule.Match.MatchesComm(st.Comm) {
-			continue
-		}
-		return rule, true
 	}
 	return config.ThreadRule{}, false
 }
 
+func matchSingleThreadCriteria(m config.ThreadMatch, isMain bool, st procfs.ThreadStat) bool {
+	if m.Scheduler != "" && st.Scheduler != m.Scheduler {
+		return false
+	}
+	if m.Priority != nil && st.RTPriority != *m.Priority {
+		return false
+	}
+	if m.MinPriority != nil && st.RTPriority < *m.MinPriority {
+		return false
+	}
+	if m.Nice != nil && st.Nice != *m.Nice {
+		return false
+	}
+	if m.CommRegex != "" && !m.MatchesComm(st.Comm) {
+		return false
+	}
+	if m.MainThread != nil && isMain != *m.MainThread {
+		return false
+	}
+	return true
+}
+
 // IsProtected reports whether st matches a ThreadRule with action "protect".
 // NOTE: This check is used ONLY for regular workers (RespectProtected=true), never for compositor/manager.
-func IsProtected(rules []config.ThreadRule, st procfs.ThreadStat) bool {
-	rule, ok := MatchThreadRule(rules, st)
+func IsProtected(rules []config.ThreadRule, pid int, st procfs.ThreadStat) bool {
+	rule, ok := MatchThreadRule(rules, pid, st)
 	return ok && rule.EffectiveAction() == config.ThreadActionProtect
 }
 
-// ApplyProcess enumerates every TID of pid and applies target (plus per-profile ThreadRules)
-// per TID with Strict Delta-Check.
+// ApplyProcess enumerates every TID of pid and applies target (plus per-profile ProtectedThreads
+// and ThreadRules) per TID with Strict Delta-Check.
 func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error) {
 	var res ApplyResult
 	e.mu.RLock()
@@ -191,8 +236,9 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 
 	res.TotalThreads = len(stats)
 
-	// Determine whether this apply pass promotes any thread to RT (main policy or an apply rule).
-	needsRT := !normTarget.RestoreNative && (normTarget.Scheduler.IsRT() || hasRTApplyRule(normTarget.ThreadRules))
+	// Determine whether this apply pass promotes any thread to RT (process baseline or any apply rule).
+	needsRT := !normTarget.RestoreNative &&
+		(normTarget.Scheduler.IsRT() || hasRTApplyRule(normTarget.ProtectedThreads) || hasRTApplyRule(normTarget.ThreadRules))
 
 	// RT entry invariant: raise RLIMIT_RTTIME strictly BEFORE promoting any thread to RT
 	// (prevents rtkit/PipeWire's 200ms limit from causing kernel SIGKILL exit 137).
@@ -207,6 +253,9 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 			return res, err
 		}
 	}
+
+	tracker := newGroupTracker()
+	defaultPolSummary := formatApplyTargetSummary(normTarget)
 
 	for _, st := range stats {
 		saved, hasSaved := e.getSavedNative(st.TID)
@@ -234,8 +283,8 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 			continue
 		}
 
-		if normTarget.RespectProtected && len(normTarget.ThreadRules) > 0 {
-			// Match against original native state if this TID was previously overridden by us,
+		if normTarget.RespectProtected {
+			// Match protected_threads FIRST against original native state if previously overridden,
 			// so rolling resyncs stay deterministic and config reloads back to "protect" restore cleanly.
 			matchStat := st
 			if hasSaved {
@@ -244,12 +293,12 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 				matchStat.Nice = saved.Nice
 			}
 
-			if rule, matched := MatchThreadRule(normTarget.ThreadRules, matchStat); matched {
+			if rule, matched := MatchThreadRule(normTarget.ProtectedThreads, pid, matchStat); matched {
 				action := rule.EffectiveAction()
 				switch action {
 				case config.ThreadActionProtect:
 					if hasSaved {
-						// User switched this native rule back to protect (e.g. via reload): restore original state!
+						// User switched this protected rule back to protect (e.g. via reload): restore original state!
 						changed, err := e.restoreNativeThread(st, saved)
 						e.deleteSavedNative(st.TID)
 						if err != nil {
@@ -267,10 +316,11 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 						}
 					}
 					res.SkippedProtected++
+					tracker.add(rule.DisplayName(), rule.Label, "protected", string(action), "native")
 					continue
 
 				case config.ThreadActionInherit:
-					if rule.EffectiveCategory() == config.ThreadCategoryNative && !hasSaved {
+					if !hasSaved {
 						e.snapshotNativeThread(pid, st)
 					}
 					e.applySingleThread(st, ApplyTarget{
@@ -280,22 +330,26 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 						CPUs:             normTarget.CPUs,
 						RespectProtected: false,
 					}, &res)
+					tracker.add(rule.DisplayName(), rule.Label, "protected", string(action), defaultPolSummary)
 					continue
 
 				case config.ThreadActionApply:
-					if rule.Policy == nil {
+					pol := effectiveRulePolicy(rule)
+					if pol == nil {
 						res.SkippedProtected++
+						tracker.add(rule.DisplayName(), rule.Label, "protected", string(config.ThreadActionProtect), "native")
 						continue
 					}
-					if rule.EffectiveCategory() == config.ThreadCategoryNative && !hasSaved {
+					if !hasSaved {
 						e.snapshotNativeThread(pid, st)
 					}
-					ruleTarget := buildThreadPolicyTarget(*rule.Policy, normTarget.Topo)
+					ruleTarget := buildThreadPolicyTarget(*pol, normTarget.Topo)
 					e.applySingleThread(st, ruleTarget, &res)
+					tracker.add(rule.DisplayName(), rule.Label, "protected", string(action), pol.String())
 					continue
 				}
 			} else if hasSaved {
-				// Previously overridden native thread no longer matches any rule (e.g. rule removed):
+				// Previously overridden native thread no longer matches any protected rule (e.g. rule removed):
 				// restore it safely from snapshot before moving on.
 				changed, err := e.restoreNativeThread(st, saved)
 				e.deleteSavedNative(st.TID)
@@ -316,6 +370,46 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 				}
 				continue
 			}
+
+			// Evaluate custom per-profile thread_rules AFTER protected_threads.
+			if rule, matched := MatchThreadRule(normTarget.ThreadRules, pid, st); matched {
+				action := rule.EffectiveAction()
+				switch action {
+				case config.ThreadActionProtect:
+					res.SkippedProtected++
+					tracker.add(rule.DisplayName(), rule.Label, "rule", string(action), "untouched")
+					continue
+
+				case config.ThreadActionInherit:
+					e.applySingleThread(st, ApplyTarget{
+						Scheduler:        normTarget.Scheduler,
+						Priority:         normTarget.Priority,
+						Nice:             normTarget.Nice,
+						CPUs:             normTarget.CPUs,
+						RespectProtected: false,
+					}, &res)
+					tracker.add(rule.DisplayName(), rule.Label, "rule", string(action), defaultPolSummary)
+					continue
+
+				case config.ThreadActionApply:
+					pol := effectiveRulePolicy(rule)
+					if pol == nil {
+						e.applySingleThread(st, ApplyTarget{
+							Scheduler:        normTarget.Scheduler,
+							Priority:         normTarget.Priority,
+							Nice:             normTarget.Nice,
+							CPUs:             normTarget.CPUs,
+							RespectProtected: false,
+						}, &res)
+						tracker.add(rule.DisplayName(), rule.Label, "rule", string(config.ThreadActionInherit), defaultPolSummary)
+						continue
+					}
+					ruleTarget := buildThreadPolicyTarget(*pol, normTarget.Topo)
+					e.applySingleThread(st, ruleTarget, &res)
+					tracker.add(rule.DisplayName(), rule.Label, "rule", string(action), pol.String())
+					continue
+				}
+			}
 		}
 
 		e.applySingleThread(st, ApplyTarget{
@@ -325,7 +419,10 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 			CPUs:             normTarget.CPUs,
 			RespectProtected: false,
 		}, &res)
+		tracker.add("default", "Process baseline policy", "default", string(config.ThreadActionApply), defaultPolSummary)
 	}
+
+	res.Groups = tracker.build()
 
 	// Clean up any savedNative entries for TIDs that vanished from /proc/<pid>/task/.
 	if normTarget.RestoreNative {
@@ -343,6 +440,118 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 	}
 
 	return res, res.FirstErr
+}
+
+// InspectThreads performs a strictly read-only evaluation of every live TID of pid
+// against target's ProtectedThreads, ThreadRules, and baseline policy.
+func (e *Enforcer) InspectThreads(pid int, target ApplyTarget) ([]ThreadInspection, error) {
+	if pid <= 0 {
+		return nil, nil
+	}
+	stats, err := e.proc.ListThreadStats(pid)
+	if err != nil {
+		if procfs.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("enforcer: inspect threads for pid %d: %w", pid, err)
+	}
+
+	defaultPolSummary := formatApplyTargetSummary(target)
+	rows := make([]ThreadInspection, 0, len(stats))
+	for _, st := range stats {
+		var curCPUs []int
+		if e.ops != nil {
+			if cpus, err := e.ops.GetAffinity(st.TID); err == nil {
+				curCPUs = slices.Clone(cpus)
+				slices.Sort(curCPUs)
+			}
+		}
+
+		row := ThreadInspection{
+			TID:          st.TID,
+			Comm:         st.Comm,
+			IsMain:       st.TID == pid,
+			CurrentSched: st.Scheduler,
+			CurrentPrio:  st.RTPriority,
+			CurrentNice:  st.Nice,
+			CurrentCPUs:  curCPUs,
+			Group:        "default",
+			GroupKind:    "default",
+			Action:       string(config.ThreadActionApply),
+			TargetPolicy: defaultPolSummary,
+		}
+
+		if target.RespectProtected {
+			matchStat := st
+			if saved, hasSaved := e.getSavedNative(st.TID); hasSaved {
+				matchStat.Scheduler = saved.Scheduler
+				matchStat.RTPriority = saved.RTPriority
+				matchStat.Nice = saved.Nice
+			}
+
+			if rule, matched := MatchThreadRule(target.ProtectedThreads, pid, matchStat); matched {
+				act := rule.EffectiveAction()
+				row.Group = rule.DisplayName()
+				row.GroupKind = "protected"
+				row.Action = string(act)
+				switch act {
+				case config.ThreadActionProtect:
+					row.TargetPolicy = "native (protected)"
+				case config.ThreadActionInherit:
+					row.TargetPolicy = defaultPolSummary
+				case config.ThreadActionApply:
+					if pol := effectiveRulePolicy(rule); pol != nil {
+						row.TargetPolicy = pol.String()
+					}
+				}
+			} else if rule, matched := MatchThreadRule(target.ThreadRules, pid, st); matched {
+				act := rule.EffectiveAction()
+				row.Group = rule.DisplayName()
+				row.GroupKind = "rule"
+				row.Action = string(act)
+				switch act {
+				case config.ThreadActionProtect:
+					row.TargetPolicy = "untouched (protected)"
+				case config.ThreadActionInherit:
+					row.TargetPolicy = defaultPolSummary
+				case config.ThreadActionApply:
+					if pol := effectiveRulePolicy(rule); pol != nil {
+						row.TargetPolicy = pol.String()
+					}
+				}
+			}
+		}
+
+		rows = append(rows, row)
+	}
+
+	kindOrder := func(k string) int {
+		switch k {
+		case "protected":
+			return 0
+		case "rule":
+			return 1
+		default:
+			return 2
+		}
+	}
+	slices.SortStableFunc(rows, func(a, b ThreadInspection) int {
+		if ka, kb := kindOrder(a.GroupKind), kindOrder(b.GroupKind); ka != kb {
+			return ka - kb
+		}
+		if a.Group != b.Group {
+			return strings.Compare(a.Group, b.Group)
+		}
+		if a.IsMain != b.IsMain {
+			if a.IsMain {
+				return -1
+			}
+			return 1
+		}
+		return a.TID - b.TID
+	})
+
+	return rows, nil
 }
 
 func (e *Enforcer) applySingleThread(st procfs.ThreadStat, target ApplyTarget, res *ApplyResult) {
@@ -386,13 +595,95 @@ func buildThreadPolicyTarget(pol config.Policy, topo *topology.Topology) ApplyTa
 	}
 }
 
+func effectiveRulePolicy(r config.ThreadRule) *config.Policy {
+	if r.Policy != nil {
+		return r.Policy
+	}
+	return r.General
+}
+
 func hasRTApplyRule(rules []config.ThreadRule) bool {
 	for _, r := range rules {
-		if r.EffectiveAction() == config.ThreadActionApply && r.Policy != nil && r.Policy.Scheduler.IsRT() {
+		if !r.IsEnabled() || r.EffectiveAction() != config.ThreadActionApply {
+			continue
+		}
+		if pol := effectiveRulePolicy(r); pol != nil && pol.Scheduler.IsRT() {
 			return true
 		}
 	}
 	return false
+}
+
+func formatApplyTargetSummary(t ApplyTarget) string {
+	sched := t.Scheduler
+	if sched == "" {
+		sched = config.SchedOther
+	}
+	var nicePtr *int
+	if !sched.IsRT() && sched != config.SchedIdle {
+		n := t.Nice
+		nicePtr = &n
+	}
+	return config.Policy{
+		Scheduler: sched,
+		Priority:  t.Priority,
+		Nice:      nicePtr,
+		Affinity:  t.AffinityRole,
+	}.String()
+}
+
+type groupTracker struct {
+	order []string
+	items map[string]*ThreadGroupStat
+}
+
+func newGroupTracker() *groupTracker {
+	return &groupTracker{
+		items: make(map[string]*ThreadGroupStat),
+	}
+}
+
+func (g *groupTracker) add(name, label, kind, action, policy string) {
+	key := kind + ":" + name
+	if st, ok := g.items[key]; ok {
+		st.Count++
+		return
+	}
+	g.order = append(g.order, key)
+	g.items[key] = &ThreadGroupStat{
+		Name:   name,
+		Label:  label,
+		Kind:   kind,
+		Action: action,
+		Policy: policy,
+		Count:  1,
+	}
+}
+
+func (g *groupTracker) build() []ThreadGroupStat {
+	if len(g.order) == 0 {
+		return nil
+	}
+	out := make([]ThreadGroupStat, 0, len(g.order))
+	for _, key := range g.order {
+		out = append(out, *g.items[key])
+	}
+	kindRank := func(k string) int {
+		switch k {
+		case "rule":
+			return 0
+		case "default":
+			return 1
+		case "protected":
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortStableFunc(out, func(a, b ThreadGroupStat) int {
+		return kindRank(a.Kind) - kindRank(b.Kind)
+	})
+	return out
 }
 
 func (e *Enforcer) getSavedNative(tid int) (SavedNativeThread, bool) {
@@ -569,7 +860,7 @@ func (e *Enforcer) restoreRTTimeLimit(pid int) error {
 //     followed strictly by setpriority(PRIO_PROCESS, tid, nice).
 //   - All calls target the exact tid.
 func (e *Enforcer) ApplyThread(st procfs.ThreadStat, target ApplyTarget) (bool, error) {
-	if target.RespectProtected && IsProtected(target.ThreadRules, st) {
+	if target.RespectProtected && (IsProtected(target.ProtectedThreads, 0, st) || IsProtected(target.ThreadRules, 0, st)) {
 		return false, nil
 	}
 

@@ -1203,3 +1203,227 @@ func TestRTWarmup_ColdStartSkipsDelayForAlreadyRunningOldProcess(t *testing.T) {
 		t.Fatal("compositor should be boosted immediately for already-old RT process on cold start")
 	}
 }
+
+func TestModel2A_PerThreadRT_Warmup_LiveHotSwap_And_Shutdown(t *testing.T) {
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles", "defaults")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootCfg := `{
+  profiles_defaults_dir: "./profiles/defaults"
+  profiles_user_dir: "./profiles/user"
+  enabled_profiles: ["osu"]
+  compositor: {
+    enabled: true
+    scheduler: "RR"
+    step: 2
+    xwayland_step: 1
+    max_priority: 45
+  }
+}`
+	osuProf := `{
+  name: "osu"
+  tags: ["game"]
+  worker_mode: "rolling"
+  debounce_ms: 20
+  resync_ms: 5000
+  rt_delay_ms: 120
+  match: { comm_regex: "^osu!$" }
+  general: { scheduler: "OTHER", nice: -5, affinity: "all" }
+  power_plans: { power-saver: { nice: 0 } }
+  thread_rules: [
+    {
+      name: "critical"
+      label: "Critical gameplay & input"
+      match_any: [
+        { main_thread: true }
+        { comm_regex: "^(Draw \\(GameThrea|HID System Even)$" }
+      ]
+      general: { scheduler: "OTHER", nice: -20, affinity: "all" }
+      power_plans: {
+        power-saver: { nice: -5 }
+        performance: { scheduler: "FIFO", priority: 1, affinity: "p_cores_phys", compositor_boost: true }
+      }
+    }
+    {
+      name: "gc"
+      label: "GC & Finalizer"
+      match: { comm_regex: "^(\\.NET BGC|\\.NET Finalizer)$" }
+      general: { scheduler: "OTHER", nice: -15, affinity: "all" }
+      power_plans: { power-saver: { nice: -5 } }
+    }
+  ]
+  protected_threads: [
+    { name: "rt_audio_fifo", match: { scheduler: "FIFO", min_priority: 50 }, action: "protect" }
+    { name: "rt_audio_rr",   match: { scheduler: "RR",   min_priority: 2  }, action: "protect" }
+    { name: "batch_workers", match: { scheduler: "BATCH"                  }, action: "protect" }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "config.hjson"), []byte(rootCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "osu.hjson"), []byte(osuProf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	topo := testHybridTopology()
+	sys := newFakeSystem(topo.All)
+	seedWaylandCompositor(sys)
+
+	enf := enforcer.New(sys, sys)
+	enf.SetSelfPID(99999)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("performance")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("New dispatcher: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- disp.Run(ctx) }()
+	<-disp.Ready()
+
+	// Spawn osu! via fresh EXEC in performance mode with mixed critical/gc/shader/bg/protected threads.
+	sys.addProcess(
+		config.ProcessIdentity{PID: 500, Comm: "osu!", Exe: "/opt/osu/osu!"},
+		[]procfs.ThreadStat{
+			{PID: 500, TID: 500, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},               // main -> critical
+			{PID: 500, TID: 501, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},               // aux -> default bg
+			{PID: 500, TID: 502, Comm: "Draw (GameThrea", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},    // critical
+			{PID: 500, TID: 503, Comm: ".NET BGC", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},           // gc
+			{PID: 500, TID: 504, Comm: "osu!:sh0", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},           // shader -> default bg
+			{PID: 500, TID: 505, Comm: "data-loop.0", Scheduler: config.SchedFIFO, RTPriority: 83, PolicyRaw: procfs.SchedFIFO},    // protected
+		},
+	)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 500, TID: 500}
+
+	// 1. During 120ms warm-up: critical MUST stay OTHER -20 (no RT, no SCHED_RESET_ON_FORK), compositor NOT boosted!
+	waitUntil(t, 500*time.Millisecond, "osu! enters rt_warmup in OTHER", func() bool {
+		st, err := disp.Status(ctx)
+		return err == nil && len(st.Managed) == 1 && st.Managed[0].Contract.IsRTWarmup()
+	})
+	thMain, _, _ := sys.threadState(500, 500)
+	thDraw, _, _ := sys.threadState(500, 502)
+	if thMain.Scheduler != config.SchedOther || thMain.Nice != -20 || thDraw.Scheduler != config.SchedOther || thDraw.Nice != -20 {
+		t.Fatalf("during rt_warmup critical threads must be OTHER -20, got main=%+v draw=%+v", thMain, thDraw)
+	}
+	if comp.Status().Boosted {
+		t.Fatal("compositor must NOT be boosted during rt_warmup")
+	}
+
+	// 2. After warm-up finishes: compositor EnsureBoost MUST run strictly BEFORE critical enters FIFO 1!
+	sys.clearLog()
+	waitUntil(t, 2*time.Second, "critical threads promoted to FIFO 1 after warm-up", func() bool {
+		th, cpus, ok := sys.threadState(500, 502)
+		return ok && th.Scheduler == config.SchedFIFO && th.RTPriority == 1 && slices.Equal(cpus, topo.PCoresPhys)
+	})
+	if !comp.Status().Boosted || comp.Status().CompositorPrio != 3 || comp.Status().XWaylandPrio != 2 {
+		t.Fatalf("expected compositor boosted (+2/+1 -> RR 3 / RR 2), got %+v", comp.Status())
+	}
+	recs := sys.records()
+	idxCompBoost := -1
+	idxCritRT := -1
+	for i, r := range recs {
+		if r.Op == "SetScheduler" && r.TID == 101 && r.Priority == 3 && idxCompBoost < 0 {
+			idxCompBoost = i
+		}
+		if r.Op == "SetScheduler" && (r.TID == 500 || r.TID == 502) && r.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) && idxCritRT < 0 {
+			idxCritRT = i
+		}
+	}
+	if idxCompBoost < 0 || idxCritRT < 0 || idxCompBoost >= idxCritRT {
+		t.Fatalf("compositor EnsureBoost (%d) must precede thread_rules RT entry (%d)", idxCompBoost, idxCritRT)
+	}
+
+	// Verify GC stayed OTHER -15 all, osu!:sh0 & aux osu! stayed OTHER -5 all, PipeWire stayed FF 83.
+	thGC, cpusGC, _ := sys.threadState(500, 503)
+	thShader, cpusShader, _ := sys.threadState(500, 504)
+	thAux, cpusAux, _ := sys.threadState(500, 501)
+	thPW, _, _ := sys.threadState(500, 505)
+	if thGC.Scheduler != config.SchedOther || thGC.Nice != -15 || !slices.Equal(cpusGC, topo.All) {
+		t.Fatalf("GC thread = %+v cpus=%v, want OTHER -15 all", thGC, cpusGC)
+	}
+	if thShader.Scheduler != config.SchedOther || thShader.Nice != -5 || !slices.Equal(cpusShader, topo.All) {
+		t.Fatalf("osu!:sh0 = %+v cpus=%v, want OTHER -5 all", thShader, cpusShader)
+	}
+	if thAux.Scheduler != config.SchedOther || thAux.Nice != -5 || !slices.Equal(cpusAux, topo.All) {
+		t.Fatalf("aux osu! (TID!=PID) = %+v cpus=%v, want OTHER -5 all", thAux, cpusAux)
+	}
+	if thPW.Scheduler != config.SchedFIFO || thPW.RTPriority != 83 {
+		t.Fatalf("protected PipeWire = %+v, want untouched FF 83", thPW)
+	}
+
+	// Verify InspectWithThreads returns all 6 threads with accurate groups.
+	insp, err := disp.InspectWithThreads(ctx, 500, true)
+	if err != nil || len(insp.Threads) != 6 {
+		t.Fatalf("InspectWithThreads(500, true): err=%v len=%d", err, len(insp.Threads))
+	}
+
+	// 3. Live Hot-Swap performance -> balanced: critical reverts to OTHER -20 strictly BEFORE compositor Restore!
+	sys.clearLog()
+	powerSrc.Emit("balanced")
+	waitUntil(t, 2*time.Second, "balanced hot-swap reverts critical and restores compositor", func() bool {
+		th, cpus, _ := sys.threadState(500, 502)
+		return !comp.Status().Boosted && th.Scheduler == config.SchedOther && th.Nice == -20 && slices.Equal(cpus, topo.All)
+	})
+	recs = sys.records()
+	idxLastCritRevert := -1
+	idxCompRestore := -1
+	for i, r := range recs {
+		if r.Op == "SetScheduler" && (r.TID == 500 || r.TID == 502) && r.Policy == procfs.SchedNormal {
+			idxLastCritRevert = i
+		}
+		if r.Op == "SetScheduler" && r.TID == 101 && r.Priority == 2 && idxCompRestore < 0 {
+			idxCompRestore = i
+		}
+	}
+	if idxLastCritRevert < 0 || idxCompRestore < 0 || idxLastCritRevert >= idxCompRestore {
+		t.Fatalf("critical RT revert (%d) must precede compositor Restore (%d)", idxLastCritRevert, idxCompRestore)
+	}
+
+	// 4. Switch back to performance, then verify gracefulShutdown reverts critical BEFORE compositor Restore!
+	powerSrc.Emit("performance")
+	waitUntil(t, 2*time.Second, "re-enter performance RT", func() bool {
+		th, _, _ := sys.threadState(500, 502)
+		return th.Scheduler == config.SchedFIFO && comp.Status().Boosted
+	})
+	sys.clearLog()
+	cancel()
+	<-runDone
+
+	thDrawAfter, cpusAfter, _ := sys.threadState(500, 502)
+	if thDrawAfter.Scheduler != config.SchedOther || !slices.Equal(cpusAfter, topo.All) || comp.Status().Boosted {
+		t.Fatalf("gracefulShutdown must revert thread_rules RT & compositor, got draw=%+v cpus=%v comp=%+v", thDrawAfter, cpusAfter, comp.Status())
+	}
+	recs = sys.records()
+	idxLastCritRevert = -1
+	idxCompRestore = -1
+	for i, r := range recs {
+		if r.Op == "SetScheduler" && (r.TID == 500 || r.TID == 502) && r.Policy == procfs.SchedNormal {
+			idxLastCritRevert = i
+		}
+		if r.Op == "SetScheduler" && r.TID == 101 && r.Priority == 2 && idxCompRestore < 0 {
+			idxCompRestore = i
+		}
+	}
+	if idxLastCritRevert < 0 || idxCompRestore < 0 || idxLastCritRevert >= idxCompRestore {
+		t.Fatalf("shutdown critical revert (%d) must precede compositor Restore (%d)", idxLastCritRevert, idxCompRestore)
+	}
+}

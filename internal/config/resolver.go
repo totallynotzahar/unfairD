@@ -26,21 +26,22 @@ type ReasonStep struct {
 
 // Contract is the resolved scheduling target issued by the dispatcher to a worker.
 type Contract struct {
-	ProfileName     string        `json:"profile_name"`
-	Scheduler       Scheduler     `json:"scheduler"`
-	Priority        int           `json:"priority"`
-	Nice            int           `json:"nice"`
-	Affinity        topology.Role `json:"affinity"`
-	CompositorBoost bool          `json:"compositor_boost"`
-	WorkerMode      WorkerMode    `json:"worker_mode"`
-	DebounceMS      int           `json:"debounce_ms"`
-	ResyncMS        int           `json:"resync_ms"`
-	Threads         []ThreadRule  `json:"threads,omitempty"`
-	RestoreNative   bool          `json:"-"`
-	Trace           []ReasonStep  `json:"trace"`
+	ProfileName      string        `json:"profile_name"`
+	Scheduler        Scheduler     `json:"scheduler"`
+	Priority         int           `json:"priority"`
+	Nice             int           `json:"nice"`
+	Affinity         topology.Role `json:"affinity"`
+	CompositorBoost  bool          `json:"compositor_boost"`
+	WorkerMode       WorkerMode    `json:"worker_mode"`
+	DebounceMS       int           `json:"debounce_ms"`
+	ResyncMS         int           `json:"resync_ms"`
+	ProtectedThreads []ThreadRule  `json:"protected_threads,omitempty"`
+	ThreadRules      []ThreadRule  `json:"thread_rules,omitempty"`
+	RestoreNative    bool          `json:"-"`
+	Trace            []ReasonStep  `json:"trace"`
 }
 
-// Policy extracts the effective Policy representation of the contract.
+// Policy extracts the effective process-level Policy representation of the contract.
 func (c Contract) Policy() Policy {
 	var nicePtr *int
 	if !c.Scheduler.IsRT() && c.Scheduler != SchedIdle {
@@ -57,15 +58,108 @@ func (c Contract) Policy() Policy {
 	}
 }
 
+// HasRT reports whether either the process baseline policy or any active apply rule
+// in ThreadRules or ProtectedThreads targets a Real-Time scheduler (SCHED_FIFO / SCHED_RR).
+func (c Contract) HasRT() bool {
+	if c.Scheduler.IsRT() {
+		return true
+	}
+	for _, r := range c.ThreadRules {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply && r.Policy != nil && r.Policy.Scheduler.IsRT() {
+			return true
+		}
+	}
+	for _, r := range c.ProtectedThreads {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply && r.Policy != nil && r.Policy.Scheduler.IsRT() {
+			return true
+		}
+	}
+	return false
+}
+
+// MaxRT returns the highest RT priority across the process baseline policy and all active
+// apply rules in ThreadRules and ProtectedThreads (0 if no RT target).
+func (c Contract) MaxRT() int {
+	maxPrio := 0
+	if c.Scheduler.IsRT() && c.Priority > maxPrio {
+		maxPrio = c.Priority
+	}
+	for _, r := range c.ThreadRules {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply && r.Policy != nil && r.Policy.Scheduler.IsRT() {
+			if r.Policy.Priority > maxPrio {
+				maxPrio = r.Policy.Priority
+			}
+		}
+	}
+	for _, r := range c.ProtectedThreads {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply && r.Policy != nil && r.Policy.Scheduler.IsRT() {
+			if r.Policy.Priority > maxPrio {
+				maxPrio = r.Policy.Priority
+			}
+		}
+	}
+	return maxPrio
+}
+
+// MaxBoostedRT returns the highest RT priority requesting compositor_boost across the
+// process baseline policy and all active apply rules in ThreadRules / ProtectedThreads.
+func (c Contract) MaxBoostedRT() int {
+	maxPrio := 0
+	if c.Scheduler.IsRT() && c.CompositorBoost && c.Priority > maxPrio {
+		maxPrio = c.Priority
+	}
+	checkRule := func(r ThreadRule, defaultBoost bool) {
+		if !r.IsEnabled() || r.EffectiveAction() != ThreadActionApply || r.Policy == nil || !r.Policy.Scheduler.IsRT() {
+			return
+		}
+		boost := defaultBoost
+		if r.Policy.CompositorBoost != nil {
+			boost = *r.Policy.CompositorBoost
+		}
+		if boost && r.Policy.Priority > maxPrio {
+			maxPrio = r.Policy.Priority
+		}
+	}
+	for _, r := range c.ThreadRules {
+		checkRule(r, true)
+	}
+	for _, r := range c.ProtectedThreads {
+		checkRule(r, false)
+	}
+	return maxPrio
+}
+
+// HasPinnedAffinity reports whether the process baseline policy or any active apply rule
+// restricts CPU affinity away from RoleAll.
+func (c Contract) HasPinnedAffinity() bool {
+	if c.Affinity != "" && c.Affinity != topology.RoleAll {
+		return true
+	}
+	for _, r := range c.ThreadRules {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply && r.Policy != nil &&
+			r.Policy.Affinity != "" && r.Policy.Affinity != topology.RoleAll {
+			return true
+		}
+	}
+	for _, r := range c.ProtectedThreads {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply && r.Policy != nil &&
+			r.Policy.Affinity != "" && r.Policy.Affinity != topology.RoleAll {
+			return true
+		}
+	}
+	return false
+}
+
 // EqualTarget reports whether two contracts enforce the exact same OS-level parameters
-// (including per-profile thread rules).
+// (including per-profile protected_threads and thread_rules).
 func (c Contract) EqualTarget(other Contract) bool {
 	return c.Scheduler == other.Scheduler &&
 		c.Priority == other.Priority &&
 		c.Nice == other.Nice &&
 		c.Affinity == other.Affinity &&
 		c.CompositorBoost == other.CompositorBoost &&
-		EqualThreadRules(c.Threads, other.Threads)
+		EqualThreadRules(c.ProtectedThreads, other.ProtectedThreads) &&
+		EqualThreadRules(c.ThreadRules, other.ThreadRules)
 }
 
 // IsRTWarmup reports whether this contract is currently deferred by an rt_delay_ms warm-up window.
@@ -157,22 +251,26 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 		compBoost = *prof.General.CompositorBoost
 	}
 
-	threadsCopy := make([]ThreadRule, len(prof.Threads))
-	for i := range prof.Threads {
-		threadsCopy[i] = prof.Threads[i].Clone()
+	powerEnabled := true
+	if cfg != nil {
+		powerEnabled = cfg.Sensors.PowerProfiles.IsEnabled()
 	}
 
+	resolvedProtected := resolveThreadRuleList(prof.ProtectedThreads, env, powerEnabled, false)
+	resolvedThreadRules := resolveThreadRuleList(prof.ThreadRules, env, powerEnabled, true)
+
 	contract := Contract{
-		ProfileName:     prof.Name,
-		Scheduler:       sched,
-		Priority:        prof.General.Priority,
-		Nice:            prof.General.NiceValue(),
-		Affinity:        affinity,
-		CompositorBoost: compBoost,
-		WorkerMode:      prof.WorkerMode,
-		DebounceMS:      prof.DebounceMS,
-		ResyncMS:        prof.ResyncMS,
-		Threads:         threadsCopy,
+		ProfileName:      prof.Name,
+		Scheduler:        sched,
+		Priority:         prof.General.Priority,
+		Nice:             prof.General.NiceValue(),
+		Affinity:         affinity,
+		CompositorBoost:  compBoost,
+		WorkerMode:       prof.WorkerMode,
+		DebounceMS:       prof.DebounceMS,
+		ResyncMS:         prof.ResyncMS,
+		ProtectedThreads: resolvedProtected,
+		ThreadRules:      resolvedThreadRules,
 	}
 	contract.Trace = append(contract.Trace, ReasonStep{
 		Stage:   "general",
@@ -181,10 +279,6 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 	})
 
 	// Layer 2: Power Plan Override (applied only when power_profiles sensor is enabled or forced in dry-run).
-	powerEnabled := true
-	if cfg != nil {
-		powerEnabled = cfg.Sensors.PowerProfiles.IsEnabled()
-	}
 	if powerEnabled || env.ForcePowerPlan {
 		if patch := prof.PowerPlans.ForPlan(env.PowerProfile); patch != nil {
 			before := contract.Policy().String()
@@ -201,6 +295,17 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 			Summary: "skipped (using general)",
 			Reason:  "sensors.power_profiles.enabled is false",
 		})
+	}
+
+	// Record resolved thread_rules summary in trace for dry-run / inspect transparency.
+	for _, r := range contract.ThreadRules {
+		if r.EffectiveAction() == ThreadActionApply && r.Policy != nil {
+			contract.Trace = append(contract.Trace, ReasonStep{
+				Stage:   "thread_rule:" + r.DisplayName(),
+				Summary: r.Policy.String(),
+				Reason:  r.Label,
+			})
+		}
 	}
 
 	// Layer 3: Context Overrides (sorted stably from least specific to most specific).
@@ -237,14 +342,17 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 		}
 	}
 
-	// Layer 4: Optional manual CLI override (explicit user intent).
+	// Layer 4: Optional manual CLI override (explicit user intent overrides process & custom thread_rules).
 	if env.ManualOverride != nil {
 		before := contract.Policy().String()
 		applyPolicyPatch(&contract, *env.ManualOverride)
+		// Clear custom thread_rules apply overrides so a manual override (e.g. dropping to OTHER)
+		// reliably governs all managed non-protected threads of the process.
+		contract.ThreadRules = nil
 		contract.Trace = append(contract.Trace, ReasonStep{
 			Stage:   "manual_override",
 			Summary: fmt.Sprintf("%s -> %s", before, contract.Policy().String()),
-			Reason:  "manual CLI override",
+			Reason:  "manual CLI override (governs all non-protected threads)",
 		})
 	}
 
@@ -254,6 +362,62 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 	}
 
 	return contract
+}
+
+// ResolveThreadRulePolicy computes the concrete Policy of a ThreadRule for env and powerEnabled.
+func ResolveThreadRulePolicy(rule ThreadRule, env EnvContext, powerEnabled, defaultBoostForRT bool) Policy {
+	base := Policy{
+		Scheduler: SchedOther,
+		Affinity:  topology.RoleAll,
+	}
+	if g := rule.EffectiveGeneral(); g != nil {
+		base = g.Clone()
+		if base.Scheduler == "" {
+			base.Scheduler = SchedOther
+		}
+		if base.Affinity == "" {
+			base.Affinity = topology.RoleAll
+		}
+		if base.Scheduler.IsRT() && base.CompositorBoost == nil {
+			base.CompositorBoost = boolPtr(defaultBoostForRT)
+		}
+	}
+	if powerEnabled || env.ForcePowerPlan {
+		if patch := rule.PowerPlans.ForPlan(env.PowerProfile); patch != nil {
+			base = mergePolicyPatch(base, *patch)
+			if base.Scheduler.IsRT() && patch.CompositorBoost == nil && !defaultBoostForRT {
+				base.CompositorBoost = boolPtr(false)
+			}
+		}
+	}
+	if !base.Scheduler.IsRT() {
+		base.CompositorBoost = boolPtr(false)
+	} else if base.CompositorBoost == nil {
+		base.CompositorBoost = boolPtr(defaultBoostForRT)
+	}
+	if base.Affinity == "" {
+		base.Affinity = topology.RoleAll
+	}
+	return base
+}
+
+func resolveThreadRuleList(rules []ThreadRule, env EnvContext, powerEnabled, defaultBoostForRT bool) []ThreadRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]ThreadRule, 0, len(rules))
+	for _, r := range rules {
+		if !r.IsEnabled() {
+			continue
+		}
+		cp := r.Clone()
+		if cp.EffectiveAction() == ThreadActionApply {
+			resolved := ResolveThreadRulePolicy(cp, env, powerEnabled, defaultBoostForRT)
+			cp.Policy = &resolved
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 func applyPolicyPatch(c *Contract, patch Policy) {

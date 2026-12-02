@@ -485,23 +485,23 @@ func newBuiltinProfile(name string) *Profile {
 		DebounceMS:    DefaultDebounceMS,
 		ResyncMS:      DefaultResyncMS,
 		RTDelayMS:     0,
-		AnanicySync:   boolPtr(true),
-		Threads:       DefaultNativeThreads(),
+		AnanicySync:      boolPtr(true),
+		ProtectedThreads: DefaultProtectedThreads(),
 		General: Policy{
 			Scheduler: SchedOther,
 			Nice:      intPtr(0),
 			Affinity:  topology.RoleAll,
 		},
 		FieldSources: map[string]string{
-			"enabled":        "builtin",
-			"priority_order": "builtin",
-			"worker_mode":    "builtin",
-			"debounce_ms":    "builtin",
-			"resync_ms":      "builtin",
-			"rt_delay_ms":    "builtin",
-			"ananicy_sync":   "builtin",
-			"threads":        "builtin",
-			"general":        "builtin",
+			"enabled":           "builtin",
+			"priority_order":    "builtin",
+			"worker_mode":       "builtin",
+			"debounce_ms":       "builtin",
+			"resync_ms":         "builtin",
+			"rt_delay_ms":       "builtin",
+			"ananicy_sync":      "builtin",
+			"protected_threads": "builtin",
+			"general":           "builtin",
 		},
 	}
 }
@@ -591,28 +591,47 @@ func assembleProfile(cfg *GlobalConfig, name, defFile, usrFile string) (*Profile
 		return nil, warnings, false
 	}
 
-	// Compile ThreadMatch comm_regex (if any).
-	for i := range prof.Threads {
-		if err := prof.Threads[i].Match.Compile(); err != nil {
-			warnings = append(warnings, ConfigWarning{
-				Code:     WarnInvalidValueFallback,
-				Scope:    "profile:" + name,
-				Field:    fmt.Sprintf("threads[%d].match.comm_regex", i),
-				RawValue: prof.Threads[i].Match.CommRegex,
-				Fallback: "",
-				Message:  fmt.Sprintf("invalid thread comm_regex (%v); clearing comm_regex on rule %d", err, i),
-			})
-			prof.Threads[i].Match.CommRegex = ""
-			_ = prof.Threads[i].Match.Compile()
-		}
-	}
+	// Compile ThreadMatch comm_regex across protected_threads and thread_rules.
+	compileThreadRuleSlice(prof.ProtectedThreads, "profile:"+name, "protected_threads", &warnings)
+	compileThreadRuleSlice(prof.ThreadRules, "profile:"+name, "thread_rules", &warnings)
 
-	// Emit the two independent RT warnings across general, power_plans, overrides, and threads.
+	// Emit the two independent RT warnings across general, power_plans, overrides, thread_rules, and protected_threads.
 	rtWarns := collectProfileRTWarnings(cfg, prof)
 	warnings = append(warnings, rtWarns...)
 
 	prof.Warnings = warnings
 	return prof, warnings, true
+}
+
+func compileThreadRuleSlice(rules []ThreadRule, scope, section string, warnings *[]ConfigWarning) {
+	for i := range rules {
+		if err := rules[i].Match.Compile(); err != nil {
+			*warnings = append(*warnings, ConfigWarning{
+				Code:     WarnInvalidValueFallback,
+				Scope:    scope,
+				Field:    fmt.Sprintf("%s[%d].match.comm_regex", section, i),
+				RawValue: rules[i].Match.CommRegex,
+				Fallback: "",
+				Message:  fmt.Sprintf("invalid thread comm_regex (%v); clearing comm_regex on %s[%d]", err, section, i),
+			})
+			rules[i].Match.CommRegex = ""
+			_ = rules[i].Match.Compile()
+		}
+		for j := range rules[i].MatchAny {
+			if err := rules[i].MatchAny[j].Compile(); err != nil {
+				*warnings = append(*warnings, ConfigWarning{
+					Code:     WarnInvalidValueFallback,
+					Scope:    scope,
+					Field:    fmt.Sprintf("%s[%d].match_any[%d].comm_regex", section, i, j),
+					RawValue: rules[i].MatchAny[j].CommRegex,
+					Fallback: "",
+					Message:  fmt.Sprintf("invalid thread comm_regex (%v); clearing comm_regex on %s[%d].match_any[%d]", err, section, i, j),
+				})
+				rules[i].MatchAny[j].CommRegex = ""
+				_ = rules[i].MatchAny[j].Compile()
+			}
+		}
+	}
 }
 
 func applyProfileLayer(prof *Profile, m map[string]any, source string, warnings *[]ConfigWarning) {
@@ -736,14 +755,25 @@ func applyProfileLayer(prof *Profile, m map[string]any, source string, warnings 
 		}
 	}
 
-	// Threads section (replaces baseline list if provided as array; "default" inherits baseline).
+	// Legacy `threads` key compatibility: split native entries into protected_threads and custom into thread_rules.
 	if v, ok := m["threads"]; ok && !isDefaultSentinel(v) {
-		if rules, err := parseThreadRules(v, scope, warnings); err == nil {
-			prof.Threads = rules
-			prof.FieldSources["threads"] = source
-		} else {
-			addFallback("threads", v, "default threads", fmt.Sprintf("invalid threads list (%v); keeping default threads", err))
-		}
+		*warnings = append(*warnings, ConfigWarning{
+			Code:    WarnDeprecatedField,
+			Scope:   scope,
+			Field:   "threads",
+			Message: "field `threads` is deprecated; use `protected_threads` (native app-accelerated threads) and `thread_rules` (custom per-thread policies)",
+		})
+		applyLegacyThreadsField(prof, v, source, warnings)
+	}
+
+	// Per-profile protected_threads (native app-accelerated threads; default action: protect).
+	if v, ok := m["protected_threads"]; ok && !isDefaultSentinel(v) {
+		applyThreadRuleList(&prof.ProtectedThreads, v, "protected_threads", ThreadCategoryNative, prof, source, warnings)
+	}
+
+	// Per-profile thread_rules (custom tuned thread groups with their own general + power_plans).
+	if v, ok := m["thread_rules"]; ok && !isDefaultSentinel(v) {
+		applyThreadRuleList(&prof.ThreadRules, v, "thread_rules", ThreadCategoryCustom, prof, source, warnings)
 	}
 
 	// General policy (outside power_plans — default baseline for the entire profile).
@@ -947,37 +977,193 @@ func applyPolicyMap(dst *Policy, pm map[string]any, allowPartial bool, prefix st
 	}
 }
 
-func parseThreadRules(v any, scope string, warnings *[]ConfigWarning) ([]ThreadRule, error) {
+func applyLegacyThreadsField(prof *Profile, v any, source string, warnings *[]ConfigWarning) {
+	scope := "profile:" + prof.Name
 	arr, ok := v.([]any)
 	if !ok {
-		return nil, fmt.Errorf("expected array")
+		prof.FieldSources["threads"] = "fallback"
+		*warnings = append(*warnings, ConfigWarning{
+			Code:     WarnInvalidValueFallback,
+			Scope:    scope,
+			Field:    "threads",
+			RawValue: fmt.Sprintf("%v", v),
+			Fallback: "default protected_threads",
+			Message:  "invalid legacy threads list (expected array); keeping defaults",
+		})
+		return
 	}
-	out := make([]ThreadRule, 0, len(arr))
+
+	var nativeItems []any
+	var customItems []any
+	for _, item := range arr {
+		if rm, ok := item.(map[string]any); ok {
+			if cat, ok := rm["category"].(string); ok && strings.EqualFold(strings.TrimSpace(cat), string(ThreadCategoryCustom)) {
+				customItems = append(customItems, item)
+				continue
+			}
+		}
+		nativeItems = append(nativeItems, item)
+	}
+	if len(arr) == 0 {
+		prof.ProtectedThreads = nil
+		prof.FieldSources["protected_threads"] = source
+		return
+	}
+	if len(nativeItems) > 0 {
+		applyThreadRuleList(&prof.ProtectedThreads, nativeItems, "protected_threads", ThreadCategoryNative, prof, source, warnings)
+	}
+	if len(customItems) > 0 {
+		applyThreadRuleList(&prof.ThreadRules, customItems, "thread_rules", ThreadCategoryCustom, prof, source, warnings)
+	}
+}
+
+func applyThreadRuleList(dst *[]ThreadRule, v any, section string, defaultCat ThreadCategory, prof *Profile, source string, warnings *[]ConfigWarning) {
+	scope := "profile:" + prof.Name
+	arr, ok := v.([]any)
+	if !ok {
+		prof.FieldSources[section] = "fallback"
+		*warnings = append(*warnings, ConfigWarning{
+			Code:     WarnInvalidValueFallback,
+			Scope:    scope,
+			Field:    section,
+			RawValue: fmt.Sprintf("%v", v),
+			Fallback: "default " + section,
+			Message:  fmt.Sprintf("invalid %s (expected array); keeping defaults", section),
+		})
+		return
+	}
+
+	// Explicit empty array clears the section (e.g., user wants to disable all default thread_rules).
+	if len(arr) == 0 {
+		*dst = nil
+		prof.FieldSources[section] = source
+		return
+	}
+
+	// Non-user layer ("default") defines the full baseline list cleanly.
+	if source != "user" {
+		out := make([]ThreadRule, 0, len(arr))
+		for i, item := range arr {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				*warnings = append(*warnings, ConfigWarning{
+					Code:     WarnInvalidValueFallback,
+					Scope:    scope,
+					Field:    fmt.Sprintf("%s[%d]", section, i),
+					RawValue: fmt.Sprintf("%v", item),
+					Fallback: "skipped",
+					Message:  fmt.Sprintf("%s[%d] must be an object; skipping invalid entry", section, i),
+				})
+				continue
+			}
+			var rule ThreadRule
+			prefix := threadRuleFieldPrefix(section, rm, i)
+			if overlayThreadRule(&rule, rm, defaultCat, prof, source, prefix, true, warnings) {
+				out = append(out, rule)
+			}
+		}
+		*dst = out
+		prof.FieldSources[section] = source
+		return
+	}
+
+	// User overlay layer: merge matching entries by name, label, or identical match selector
+	// while preserving untouched default entries, and append any new user rules.
+	out := make([]ThreadRule, len(*dst))
+	for i := range *dst {
+		out[i] = (*dst)[i].Clone()
+	}
+
 	for i, item := range arr {
 		rm, ok := item.(map[string]any)
 		if !ok {
 			*warnings = append(*warnings, ConfigWarning{
 				Code:     WarnInvalidValueFallback,
 				Scope:    scope,
-				Field:    fmt.Sprintf("threads[%d]", i),
+				Field:    fmt.Sprintf("%s[%d]", section, i),
 				RawValue: fmt.Sprintf("%v", item),
 				Fallback: "skipped",
-				Message:  fmt.Sprintf("threads[%d] must be an object; skipping invalid entry", i),
+				Message:  fmt.Sprintf("%s[%d] must be an object; skipping invalid entry", section, i),
 			})
 			continue
 		}
 
-		rule, ok := parseSingleThreadRule(rm, scope, fmt.Sprintf("threads[%d]", i), warnings)
-		if ok {
-			out = append(out, rule)
+		prefix := threadRuleFieldPrefix(section, rm, i)
+		idx := findMatchingThreadRuleIndex(out, rm)
+		if idx >= 0 {
+			overlayThreadRule(&out[idx], rm, defaultCat, prof, source, prefix, false, warnings)
+		} else {
+			var rule ThreadRule
+			if overlayThreadRule(&rule, rm, defaultCat, prof, source, prefix, true, warnings) {
+				out = append(out, rule)
+			}
 		}
 	}
-	return out, nil
+
+	*dst = out
+	prof.FieldSources[section] = source
 }
 
-func parseSingleThreadRule(rm map[string]any, scope, prefix string, warnings *[]ConfigWarning) (ThreadRule, bool) {
-	rule := ThreadRule{
-		Category: ThreadCategoryNative,
+func threadRuleFieldPrefix(section string, rm map[string]any, idx int) string {
+	if s, ok := rm["name"].(string); ok && strings.TrimSpace(s) != "" {
+		return section + "." + strings.TrimSpace(s)
+	}
+	return fmt.Sprintf("%s[%d]", section, idx)
+}
+
+func findMatchingThreadRuleIndex(existing []ThreadRule, rm map[string]any) int {
+	// 1. Match by explicit name (case-insensitive).
+	if s, ok := rm["name"].(string); ok && strings.TrimSpace(s) != "" {
+		want := strings.TrimSpace(s)
+		for i := range existing {
+			if existing[i].Name != "" && strings.EqualFold(existing[i].Name, want) {
+				return i
+			}
+		}
+	}
+	// 2. Match by explicit label (case-insensitive).
+	if s, ok := rm["label"].(string); ok && strings.TrimSpace(s) != "" {
+		want := strings.TrimSpace(s)
+		for i := range existing {
+			if existing[i].Label != "" && strings.EqualFold(existing[i].Label, want) {
+				return i
+			}
+		}
+	}
+	// 3. Match by identical single match selector (helpful when overriding protected_threads without name/label).
+	var dummyWarns []ConfigWarning
+	if mv, ok := rm["match"].(map[string]any); ok {
+		if probe, ok := parseThreadMatchMap(mv, "probe", "probe", &dummyWarns); ok && probe.HasSelector() {
+			for i := range existing {
+				if len(existing[i].MatchAny) == 0 && existing[i].Match.Equal(probe) {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func overlayThreadRule(
+	rule *ThreadRule,
+	rm map[string]any,
+	defaultCat ThreadCategory,
+	prof *Profile,
+	source string,
+	prefix string,
+	isNew bool,
+	warnings *[]ConfigWarning,
+) bool {
+	scope := "profile:" + prof.Name
+	if isNew {
+		rule.Category = defaultCat
+	}
+
+	if v, ok := rm["name"]; ok && !isDefaultSentinel(v) {
+		if s, ok := v.(string); ok {
+			rule.Name = strings.TrimSpace(s)
+			prof.FieldSources[prefix+".name"] = source
+		}
 	}
 
 	if v, ok := rm["category"]; ok && !isDefaultSentinel(v) {
@@ -991,8 +1177,8 @@ func parseSingleThreadRule(rm map[string]any, scope, prefix string, warnings *[]
 					Scope:    scope,
 					Field:    prefix + ".category",
 					RawValue: s,
-					Fallback: string(ThreadCategoryNative),
-					Message:  fmt.Sprintf("unknown thread category %q (expected native|custom); falling back to native", s),
+					Fallback: string(defaultCat),
+					Message:  fmt.Sprintf("unknown thread category %q (expected native|custom); falling back to %s", s, defaultCat),
 				})
 			}
 		}
@@ -1001,26 +1187,244 @@ func parseSingleThreadRule(rm map[string]any, scope, prefix string, warnings *[]
 	if v, ok := rm["label"]; ok && !isDefaultSentinel(v) {
 		if s, ok := v.(string); ok {
 			rule.Label = strings.TrimSpace(s)
+			prof.FieldSources[prefix+".label"] = source
 		}
 	}
 
-	// Support match sub-object (preferred) as well as flat scheduler/priority/min_priority fields for convenience.
-	matchMap := rm
-	if mv, ok := rm["match"]; ok {
-		if mm, ok := mv.(map[string]any); ok {
-			matchMap = mm
+	if v, ok := rm["enabled"]; ok && !isDefaultSentinel(v) {
+		if b, ok := v.(bool); ok {
+			rule.Enabled = boolPtr(b)
+			prof.FieldSources[prefix+".enabled"] = source
 		} else {
+			*warnings = append(*warnings, ConfigWarning{
+				Code:     WarnInvalidValueFallback,
+				Scope:    scope,
+				Field:    prefix + ".enabled",
+				RawValue: fmt.Sprintf("%v", v),
+				Fallback: fmt.Sprintf("%v", rule.IsEnabled()),
+				Message:  fmt.Sprintf("invalid boolean for %s.enabled (%v); keeping %v", prefix, v, rule.IsEnabled()),
+			})
+		}
+	}
+
+	// Matchers: support match_any (array of OR matchers), match (single matcher), or flat fields.
+	if mav, ok := rm["match_any"]; ok && !isDefaultSentinel(mav) {
+		arr, ok := mav.([]any)
+		if !ok {
+			*warnings = append(*warnings, ConfigWarning{
+				Code:     WarnInvalidValueFallback,
+				Scope:    scope,
+				Field:    prefix + ".match_any",
+				RawValue: fmt.Sprintf("%v", mav),
+				Fallback: "previous match",
+				Message:  fmt.Sprintf("%s.match_any must be an array of match objects", prefix),
+			})
+			if isNew {
+				return false
+			}
+		} else {
+			var parsed []ThreadMatch
+			for j, elem := range arr {
+				mm, ok := elem.(map[string]any)
+				if !ok {
+					*warnings = append(*warnings, ConfigWarning{
+						Code:     WarnInvalidValueFallback,
+						Scope:    scope,
+						Field:    fmt.Sprintf("%s.match_any[%d]", prefix, j),
+						RawValue: fmt.Sprintf("%v", elem),
+						Fallback: "skipped",
+						Message:  fmt.Sprintf("%s.match_any[%d] must be an object; skipping", prefix, j),
+					})
+					continue
+				}
+				if tm, ok := parseThreadMatchMap(mm, scope, fmt.Sprintf("%s.match_any[%d]", prefix, j), warnings); ok {
+					parsed = append(parsed, tm)
+				}
+			}
+			if len(parsed) > 0 {
+				rule.MatchAny = parsed
+				rule.Match = ThreadMatch{}
+				prof.FieldSources[prefix+".match_any"] = source
+			} else if isNew {
+				*warnings = append(*warnings, ConfigWarning{
+					Code:    WarnInvalidValueFallback,
+					Scope:   scope,
+					Field:   prefix + ".match_any",
+					Message: fmt.Sprintf("%s.match_any has no valid matchers; skipping entry", prefix),
+				})
+				return false
+			}
+		}
+	} else if mv, ok := rm["match"]; ok && !isDefaultSentinel(mv) {
+		mm, ok := mv.(map[string]any)
+		if !ok {
 			*warnings = append(*warnings, ConfigWarning{
 				Code:     WarnInvalidValueFallback,
 				Scope:    scope,
 				Field:    prefix + ".match",
 				RawValue: fmt.Sprintf("%v", mv),
-				Fallback: "skipped",
-				Message:  fmt.Sprintf("%s.match must be an object; skipping entry", prefix),
+				Fallback: "previous match",
+				Message:  fmt.Sprintf("%s.match must be an object", prefix),
 			})
-			return ThreadRule{}, false
+			if isNew {
+				return false
+			}
+		} else if tm, ok := parseThreadMatchMap(mm, scope, prefix+".match", warnings); ok {
+			rule.Match = tm
+			rule.MatchAny = nil
+			prof.FieldSources[prefix+".match"] = source
+		} else if isNew {
+			return false
+		}
+	} else if isNew {
+		// Support flat scheduler/comm_regex/main_thread fields for convenience on new rules.
+		if tm, ok := parseThreadMatchMap(rm, scope, prefix+".match", warnings); ok {
+			rule.Match = tm
+			prof.FieldSources[prefix+".match"] = source
+		} else {
+			return false
 		}
 	}
+
+	if len(rule.Matchers()) == 0 {
+		*warnings = append(*warnings, ConfigWarning{
+			Code:    WarnInvalidValueFallback,
+			Scope:   scope,
+			Field:   prefix + ".match",
+			Message: fmt.Sprintf("%s must specify at least scheduler, comm_regex, or main_thread; skipping entry", prefix),
+		})
+		return false
+	}
+
+	// Baseline policy: supports `general` (preferred, Model 2A) as well as shorthand `policy`.
+	policyProvided := false
+	for _, key := range []string{"general", "policy"} {
+		if pv, ok := rm[key]; ok && !isDefaultSentinel(pv) {
+			if pm, ok := pv.(map[string]any); ok {
+				if rule.General == nil {
+					rule.General = &Policy{}
+				}
+				applyPolicyMap(rule.General, pm, false, prefix+"."+key, prof, source, warnings)
+				prof.FieldSources[prefix+"."+key] = source
+				policyProvided = true
+			} else {
+				*warnings = append(*warnings, ConfigWarning{
+					Code:     WarnInvalidValueFallback,
+					Scope:    scope,
+					Field:    prefix + "." + key,
+					RawValue: fmt.Sprintf("%v", pv),
+					Fallback: "previous policy",
+					Message:  fmt.Sprintf("invalid %s.%s (expected object); keeping previous value", prefix, key),
+				})
+			}
+		}
+	}
+
+	// Per-power-plan overrides inside ThreadRule (Model 2A: power-saver / balanced / performance).
+	if ppv, ok := rm["power_plans"]; ok && !isDefaultSentinel(ppv) {
+		if ppm, ok := ppv.(map[string]any); ok {
+			applyRulePowerPlanField(&rule.PowerPlans.PowerSaver, ppm, "power-saver", prefix, prof, source, warnings)
+			applyRulePowerPlanField(&rule.PowerPlans.Balanced, ppm, "balanced", prefix, prof, source, warnings)
+			applyRulePowerPlanField(&rule.PowerPlans.Performance, ppm, "performance", prefix, prof, source, warnings)
+			if !rule.PowerPlans.IsEmpty() {
+				policyProvided = true
+			}
+		} else {
+			*warnings = append(*warnings, ConfigWarning{
+				Code:     WarnInvalidValueFallback,
+				Scope:    scope,
+				Field:    prefix + ".power_plans",
+				RawValue: fmt.Sprintf("%v", ppv),
+				Fallback: "previous power_plans",
+				Message:  fmt.Sprintf("expected object for %s.power_plans; keeping previous value", prefix),
+			})
+		}
+	}
+
+	// Action: explicit action wins; otherwise if policy/general/power_plans was provided -> "apply";
+	// for new native rules without policy -> "protect"; for new custom rules -> "apply".
+	if av, ok := rm["action"]; ok && !isDefaultSentinel(av) {
+		if s, ok := av.(string); ok {
+			act := ThreadAction(strings.ToLower(strings.TrimSpace(s)))
+			switch act {
+			case ThreadActionProtect, ThreadActionInherit, ThreadActionApply:
+				rule.Action = act
+				prof.FieldSources[prefix+".action"] = source
+			default:
+				fb := ThreadActionProtect
+				if defaultCat == ThreadCategoryCustom {
+					fb = ThreadActionInherit
+				}
+				*warnings = append(*warnings, ConfigWarning{
+					Code:     WarnInvalidValueFallback,
+					Scope:    scope,
+					Field:    prefix + ".action",
+					RawValue: s,
+					Fallback: string(fb),
+					Message:  fmt.Sprintf("unknown thread action %q (expected protect|inherit|apply); falling back to %s", s, fb),
+				})
+				rule.Action = fb
+			}
+		}
+	} else if policyProvided {
+		rule.Action = ThreadActionApply
+	} else if isNew {
+		if rule.EffectiveCategory() == ThreadCategoryCustom {
+			rule.Action = ThreadActionApply
+		} else {
+			rule.Action = ThreadActionProtect
+		}
+	}
+
+	if rule.EffectiveAction() == ThreadActionApply && rule.General == nil && rule.Policy == nil && rule.PowerPlans.IsEmpty() {
+		fb := ThreadActionProtect
+		if rule.EffectiveCategory() == ThreadCategoryCustom {
+			fb = ThreadActionInherit
+		}
+		*warnings = append(*warnings, ConfigWarning{
+			Code:     WarnInvalidValueFallback,
+			Scope:    scope,
+			Field:    prefix + ".action",
+			RawValue: "apply",
+			Fallback: string(fb),
+			Message:  fmt.Sprintf("%s has action=apply without general/policy/power_plans; falling back to %s", prefix, fb),
+		})
+		rule.Action = fb
+	}
+
+	return true
+}
+
+func applyRulePowerPlanField(dst **Policy, ppm map[string]any, planKey, rulePrefix string, prof *Profile, source string, warnings *[]ConfigWarning) {
+	v, ok := ppm[planKey]
+	if !ok || isDefaultSentinel(v) {
+		return
+	}
+	prefix := rulePrefix + ".power_plans." + planKey
+	pm, ok := v.(map[string]any)
+	if !ok {
+		prof.FieldSources[prefix] = "fallback"
+		*warnings = append(*warnings, ConfigWarning{
+			Code:     WarnInvalidValueFallback,
+			Scope:    "profile:" + prof.Name,
+			Field:    prefix,
+			RawValue: fmt.Sprintf("%v", v),
+			Fallback: "default",
+			Message:  fmt.Sprintf("expected object or \"default\" for %s; keeping default", prefix),
+		})
+		return
+	}
+	if len(pm) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = &Policy{}
+	}
+	applyPolicyMap(*dst, pm, true, prefix, prof, source, warnings)
+}
+
+func parseThreadMatchMap(matchMap map[string]any, scope, prefix string, warnings *[]ConfigWarning) (ThreadMatch, bool) {
+	var tm ThreadMatch
 
 	if sv, ok := matchMap["scheduler"]; ok && !isDefaultSentinel(sv) {
 		if s, ok := sv.(string); ok {
@@ -1029,137 +1433,103 @@ func parseSingleThreadRule(rm map[string]any, scope, prefix string, warnings *[]
 				*warnings = append(*warnings, ConfigWarning{
 					Code:     WarnInvalidValueFallback,
 					Scope:    scope,
-					Field:    prefix + ".match.scheduler",
+					Field:    prefix + ".scheduler",
 					RawValue: s,
 					Fallback: "skipped",
 					Message:  fmt.Sprintf("invalid scheduler %q in %s; skipping entry", s, prefix),
 				})
-				return ThreadRule{}, false
+				return ThreadMatch{}, false
 			}
-			rule.Match.Scheduler = norm
+			tm.Scheduler = norm
 		}
 	}
 
 	if pv, ok := matchMap["priority"]; ok && !isDefaultSentinel(pv) {
 		if n, ok := asInt(pv); ok && n >= 1 && n <= 99 {
-			rule.Match.Priority = intPtr(n)
+			tm.Priority = intPtr(n)
 		} else {
 			*warnings = append(*warnings, ConfigWarning{
 				Code:     WarnInvalidValueFallback,
 				Scope:    scope,
-				Field:    prefix + ".match.priority",
+				Field:    prefix + ".priority",
 				RawValue: fmt.Sprintf("%v", pv),
 				Fallback: "ignored",
-				Message:  fmt.Sprintf("invalid match.priority %v (expected 1..99); ignoring", pv),
+				Message:  fmt.Sprintf("invalid %s.priority %v (expected 1..99); ignoring", prefix, pv),
 			})
 		}
 	}
 
 	if mpv, ok := matchMap["min_priority"]; ok && !isDefaultSentinel(mpv) {
 		if n, ok := asInt(mpv); ok && n >= 1 && n <= 99 {
-			rule.Match.MinPriority = intPtr(n)
+			tm.MinPriority = intPtr(n)
 		} else {
 			*warnings = append(*warnings, ConfigWarning{
 				Code:     WarnInvalidValueFallback,
 				Scope:    scope,
-				Field:    prefix + ".match.min_priority",
+				Field:    prefix + ".min_priority",
 				RawValue: fmt.Sprintf("%v", mpv),
 				Fallback: "ignored",
-				Message:  fmt.Sprintf("invalid match.min_priority %v (expected 1..99); ignoring", mpv),
+				Message:  fmt.Sprintf("invalid %s.min_priority %v (expected 1..99); ignoring", prefix, mpv),
 			})
 		}
 	}
 
 	if nv, ok := matchMap["nice"]; ok && !isDefaultSentinel(nv) {
 		if n, ok := asInt(nv); ok && n >= -20 && n <= 19 {
-			rule.Match.Nice = intPtr(n)
+			tm.Nice = intPtr(n)
 		} else {
 			*warnings = append(*warnings, ConfigWarning{
 				Code:     WarnInvalidValueFallback,
 				Scope:    scope,
-				Field:    prefix + ".match.nice",
+				Field:    prefix + ".nice",
 				RawValue: fmt.Sprintf("%v", nv),
 				Fallback: "ignored",
-				Message:  fmt.Sprintf("invalid match.nice %v (expected -20..19); ignoring", nv),
+				Message:  fmt.Sprintf("invalid %s.nice %v (expected -20..19); ignoring", prefix, nv),
 			})
 		}
 	}
 
 	if cv, ok := matchMap["comm_regex"]; ok && !isDefaultSentinel(cv) {
 		if s, ok := cv.(string); ok {
-			rule.Match.CommRegex = s
-		}
-	}
-
-	if rule.Match.Scheduler == "" && rule.Match.CommRegex == "" {
-		*warnings = append(*warnings, ConfigWarning{
-			Code:    WarnInvalidValueFallback,
-			Scope:   scope,
-			Field:   prefix + ".match",
-			Message: fmt.Sprintf("%s.match must specify at least scheduler or comm_regex; skipping entry", prefix),
-		})
-		return ThreadRule{}, false
-	}
-
-	// Optional policy for action: "apply"
-	if pv, ok := rm["policy"]; ok && !isDefaultSentinel(pv) {
-		if pm, ok := pv.(map[string]any); ok {
-			pol := &Policy{}
-			tmpProf := &Profile{Name: strings.TrimPrefix(scope, "profile:"), FieldSources: map[string]string{}}
-			applyPolicyMap(pol, pm, false, prefix+".policy", tmpProf, "user", warnings)
-			rule.Policy = pol
+			tm.CommRegex = s
 		} else {
 			*warnings = append(*warnings, ConfigWarning{
 				Code:     WarnInvalidValueFallback,
 				Scope:    scope,
-				Field:    prefix + ".policy",
-				RawValue: fmt.Sprintf("%v", pv),
-				Fallback: "protect",
-				Message:  fmt.Sprintf("invalid policy in %s; falling back to action=protect", prefix),
+				Field:    prefix + ".comm_regex",
+				RawValue: fmt.Sprintf("%v", cv),
+				Fallback: "ignored",
+				Message:  fmt.Sprintf("invalid %s.comm_regex %v (expected string); ignoring", prefix, cv),
 			})
 		}
 	}
 
-	// Action: defaults to "apply" if policy is given, otherwise "protect".
-	if av, ok := rm["action"]; ok && !isDefaultSentinel(av) {
-		if s, ok := av.(string); ok {
-			act := ThreadAction(strings.ToLower(strings.TrimSpace(s)))
-			switch act {
-			case ThreadActionProtect, ThreadActionInherit, ThreadActionApply:
-				rule.Action = act
-			default:
-				*warnings = append(*warnings, ConfigWarning{
-					Code:     WarnInvalidValueFallback,
-					Scope:    scope,
-					Field:    prefix + ".action",
-					RawValue: s,
-					Fallback: string(ThreadActionProtect),
-					Message:  fmt.Sprintf("unknown thread action %q (expected protect|inherit|apply); falling back to protect", s),
-				})
-				rule.Action = ThreadActionProtect
-			}
-		}
-	} else {
-		if rule.Policy != nil {
-			rule.Action = ThreadActionApply
+	if mv, ok := matchMap["main_thread"]; ok && !isDefaultSentinel(mv) {
+		if b, ok := mv.(bool); ok {
+			tm.MainThread = boolPtr(b)
 		} else {
-			rule.Action = ThreadActionProtect
+			*warnings = append(*warnings, ConfigWarning{
+				Code:     WarnInvalidValueFallback,
+				Scope:    scope,
+				Field:    prefix + ".main_thread",
+				RawValue: fmt.Sprintf("%v", mv),
+				Fallback: "ignored",
+				Message:  fmt.Sprintf("invalid %s.main_thread %v (expected bool); ignoring", prefix, mv),
+			})
 		}
 	}
 
-	if rule.Action == ThreadActionApply && rule.Policy == nil {
+	if !tm.HasSelector() {
 		*warnings = append(*warnings, ConfigWarning{
-			Code:     WarnInvalidValueFallback,
-			Scope:    scope,
-			Field:    prefix + ".action",
-			RawValue: "apply",
-			Fallback: string(ThreadActionProtect),
-			Message:  fmt.Sprintf("%s has action=apply without policy; falling back to protect", prefix),
+			Code:    WarnInvalidValueFallback,
+			Scope:   scope,
+			Field:   prefix,
+			Message: fmt.Sprintf("%s must specify at least scheduler, comm_regex, or main_thread; skipping entry", prefix),
 		})
-		rule.Action = ThreadActionProtect
+		return ThreadMatch{}, false
 	}
 
-	return rule, true
+	return tm, true
 }
 
 func parseOverrides(v any, scope string, warnings *[]ConfigWarning) ([]OverrideRule, error) {
@@ -1343,17 +1713,47 @@ func collectProfileRTWarnings(cfg *GlobalConfig, prof *Profile) []ConfigWarning 
 		}
 	}
 
-	// 4. threads with action: "apply"
-	for i, tr := range prof.Threads {
-		if tr.EffectiveAction() == ThreadActionApply && tr.Policy != nil {
-			p := tr.Policy.Clone()
-			// Per-thread overrides do not implicitly trigger compositor boost unless explicitly requested.
-			if p.CompositorBoost == nil {
-				p.CompositorBoost = boolPtr(false)
+	// 4. thread_rules (Model 2A: check general and every configured power_plan; RT defaults to compositor_boost=true)
+	checkThreadRuleRT := func(section string, rules []ThreadRule, defaultBoostForRT bool) {
+		for i, tr := range rules {
+			if !tr.IsEnabled() || tr.EffectiveAction() != ThreadActionApply {
+				continue
 			}
-			warns = append(warns, CheckPolicyRTWarnings(cfg, scope, fmt.Sprintf("threads[%d].policy", i), p)...)
+			ruleLoc := fmt.Sprintf("%s[%d]", section, i)
+			if tr.Name != "" {
+				ruleLoc = section + "." + tr.Name
+			}
+			base := Policy{Scheduler: SchedOther, Affinity: topology.RoleAll}
+			if g := tr.EffectiveGeneral(); g != nil {
+				base = g.Clone()
+				if base.Scheduler == "" {
+					base.Scheduler = SchedOther
+				}
+				if base.Scheduler.IsRT() && base.CompositorBoost == nil {
+					base.CompositorBoost = boolPtr(defaultBoostForRT)
+				}
+				warns = append(warns, CheckPolicyRTWarnings(cfg, scope, ruleLoc+".general", base)...)
+			}
+			checkRulePlan := func(planName string, patch *Policy) {
+				if patch == nil {
+					return
+				}
+				if patch.Scheduler == "" && patch.Priority == 0 && patch.CompositorBoost == nil {
+					return
+				}
+				merged := mergePolicyPatch(base, *patch)
+				if merged.Scheduler.IsRT() && patch.CompositorBoost == nil && !defaultBoostForRT {
+					merged.CompositorBoost = boolPtr(false)
+				}
+				warns = append(warns, CheckPolicyRTWarnings(cfg, scope, ruleLoc+".power_plans."+planName, merged)...)
+			}
+			checkRulePlan("power-saver", tr.PowerPlans.PowerSaver)
+			checkRulePlan("balanced", tr.PowerPlans.Balanced)
+			checkRulePlan("performance", tr.PowerPlans.Performance)
 		}
 	}
+	checkThreadRuleRT("thread_rules", prof.ThreadRules, true)
+	checkThreadRuleRT("protected_threads", prof.ProtectedThreads, false)
 
 	return warns
 }

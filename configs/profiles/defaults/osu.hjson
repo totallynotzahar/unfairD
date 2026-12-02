@@ -1,22 +1,33 @@
 # Recommended default profile for osu! (Lazer / Stable)
 # Package-managed template — do not edit directly; override individual fields in ../user/osu.hjson.
 #
+# Model 2A (Whitelist per-thread scheduling):
+#   - `general` + `power_plans` sets the baseline for ALL ordinary/background threads of osu!
+#     (ThreadedTaskSch, .NET TP/JIT, osu!:sh0 shader compilation, APIAccess, Discord IPC, unnamed
+#     auxiliary threads, and any unknown threads added by future game updates).
+#     They stay in SCHED_OTHER + affinity: all under scx_lavd (never pinned to P_HT siblings).
+#   - `thread_rules` isolates ONLY the latency-critical gameplay/input/render threads into
+#     FIFO 1 + p_cores_phys in `performance`, and keeps GC/Finalizer threads in OTHER -15 + all
+#     (never RT, never locked to e_cores).
+#   - `protected_threads` is evaluated FIRST so native PipeWire FF 83, BASS Audio RR 2, and
+#     Mesa BATCH workers remain untouched unless explicitly overridden in ../user/osu.hjson.
+#
 # RT priority guide:
 #   - Recommended range for applications is 1..40 (Linux IRQ/driver threads start at FIFO 50).
 #   - Higher RT numbers do NOT add CPU power; they only order preemption between RT threads.
 #   - With compositor defaults (step=2, max_priority=45), keeping RT <= 43 lets kwin_wayland stay +2 above.
 {
   name: "osu"
-  description: "osu! (Lazer / Stable) — low-latency rhythm game"
+  description: "osu! (Lazer / Stable) — low-latency rhythm game with per-thread isolation"
   priority_order: 100
   tags: ["game", "rt_sensitive"]
   worker_mode: "rolling"
   debounce_ms: 100
   resync_ms: 1000
 
-  # Warm-up window before entering RT on fresh EXEC: keeps osu! in its non-RT `general` policy
-  # (without SCHED_RESET_ON_FORK) for 5s so PipeWire/BASS can claim native FIFO 83 / RR 2 audio
-  # threads cleanly without hitting kernel EPERM and falling back to rtkit (RR 20 / 200ms).
+  # Warm-up window before entering RT on fresh EXEC: keeps osu! (including RT thread_rules)
+  # in non-RT policies (without SCHED_RESET_ON_FORK) for 5s so PipeWire/BASS can claim native
+  # FIFO 83 / RR 2 audio threads cleanly without hitting kernel EPERM and falling back to rtkit.
   # Already-running osu! processes older than 5s skip this delay on daemon restart/reload.
   rt_delay_ms: 5000
 
@@ -28,51 +39,86 @@
     exclude_cmdline_regex: "(osu-updater|crashpad|unfaird)"
   }
 
-  # Per-profile thread rules (evaluated top-to-bottom; unmatched threads get the profile policy).
-  # Category "native" covers threads already accelerated/classified by the application itself.
-  # Default action is "protect" (leave untouched). If you override a native rule in ../user/osu.hjson
-  # with `policy: { ... }` (action: "apply") or `action: "inherit"`, unfairD snapshots the thread's
-  # original native priority and restores it cleanly when reverting or shutting down.
-  threads: [
+  # Baseline policy for all ordinary/background threads not matched by thread_rules or protected_threads
+  # (includes heavy non-latency-critical work such as osu!:sh0 shader compilation, .NET JIT, and loaders).
+  general: {
+    scheduler: "OTHER"
+    nice: -5
+    affinity: "all"
+  }
+
+  power_plans: {
+    power-saver: {
+      nice: 0
+    }
+  }
+
+  # Special tuned thread groups inside osu! (evaluated top-to-bottom AFTER protected_threads).
+  # Each group has its own `general` + `power_plans` overrides, just like the profile itself.
+  thread_rules: [
     {
-      category: "native"
+      name: "critical"
+      label: "Critical input, render, gameplay & game audio"
+      match_any: [
+        { main_thread: true }
+        { comm_regex: "^(Draw \\(GameThrea|Update \\(GameThr|HID System Even|HID Manager|libusb|wl_event_thread|osu!:gdrv0|Audio \\(GameThre|alsa-pipewire)" }
+      ]
+      general: {
+        scheduler: "OTHER"
+        nice: -20
+        affinity: "all"
+      }
+      power_plans: {
+        power-saver: {
+          nice: -5
+        }
+        performance: {
+          scheduler: "FIFO"
+          priority: 1
+          affinity: "p_cores_phys"
+          compositor_boost: true
+        }
+      }
+    }
+    {
+      name: "gc"
+      label: "GC & Finalizer (no RT, no e_cores lock)"
+      match: {
+        comm_regex: "^(\\.NET BGC|\\.NET Finalizer|Satori GC Worke)$"
+      }
+      general: {
+        scheduler: "OTHER"
+        nice: -15
+        affinity: "all"
+      }
+      power_plans: {
+        power-saver: {
+          nice: -5
+        }
+      }
+    }
+  ]
+
+  # Native app/system-accelerated threads (evaluated FIRST; left untouched by default).
+  # If overridden in ../user/osu.hjson, unfairD snapshots original native state and restores it on revert/exit.
+  protected_threads: [
+    {
+      name: "rt_audio_fifo"
       label: "PipeWire / JACK / high-prio RT audio"
       match: { scheduler: "FIFO", min_priority: 50 }
       action: "protect"
     }
     {
-      category: "native"
+      name: "rt_audio_rr"
       label: "Native RR audio / rtkit threads"
       match: { scheduler: "RR", min_priority: 2 }
       action: "protect"
     }
     {
-      category: "native"
-      label: "Shader compilers / disk I/O workers"
+      name: "batch_workers"
+      label: "Shader disk cache / trace workers"
       match: { scheduler: "BATCH" }
       action: "protect"
     }
   ]
-
-  # General baseline policy for osu! (used across all plans unless overridden in power_plans,
-  # and always used when sensors.power_profiles.enabled is false or power profile is unknown).
-  general: {
-    scheduler: "OTHER"
-    nice: -20
-    affinity: "all"
-  }
-
-  # Per-power-plan overrides layered on top of `general` (only specify fields that differ).
-  power_plans: {
-    power-saver: {
-      nice: -5
-    }
-    # balanced inherits `general` (OTHER -20, affinity: all)
-    performance: {
-      scheduler: "FIFO"
-      priority: 1
-      affinity: "p_cores_phys"
-      compositor_boost: true
-    }
-  }
 }

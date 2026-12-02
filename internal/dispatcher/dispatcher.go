@@ -53,20 +53,22 @@ type DaemonStatus struct {
 
 // InspectResult describes how unfaird classifies and resolves a specific PID (`unfaird inspect`).
 type InspectResult struct {
-	PID         int                    `json:"pid"`
-	Identity    config.ProcessIdentity `json:"identity"`
-	Matched     bool                   `json:"matched"`
-	ProfileName string                 `json:"profile_name,omitempty"`
-	Managed     bool                   `json:"managed"`
-	Contract    *config.Contract       `json:"contract,omitempty"`
-	Worker      *worker.Status         `json:"worker,omitempty"`
+	PID         int                         `json:"pid"`
+	Identity    config.ProcessIdentity      `json:"identity"`
+	Matched     bool                        `json:"matched"`
+	ProfileName string                      `json:"profile_name,omitempty"`
+	Managed     bool                        `json:"managed"`
+	Contract    *config.Contract            `json:"contract,omitempty"`
+	Worker      *worker.Status              `json:"worker,omitempty"`
+	Threads     []enforcer.ThreadInspection `json:"threads,omitempty"`
 }
 
 // DryRunEntry is a single matched process entry in a read-only dry-run report.
 type DryRunEntry struct {
-	PID      int                    `json:"pid"`
-	Identity config.ProcessIdentity `json:"identity"`
-	Contract config.Contract        `json:"contract"`
+	PID      int                         `json:"pid"`
+	Identity config.ProcessIdentity      `json:"identity"`
+	Contract config.Contract             `json:"contract"`
+	Threads  []enforcer.ThreadInspection `json:"threads,omitempty"`
 }
 
 // DryRunReport summarizes what unfaird would enforce without touching the OS.
@@ -281,12 +283,17 @@ func (d *Dispatcher) Status(ctx context.Context) (DaemonStatus, error) {
 
 // Inspect inspects a single PID and returns its match status, resolved contract, and worker metrics.
 func (d *Dispatcher) Inspect(ctx context.Context, pid int) (InspectResult, error) {
+	return d.InspectWithThreads(ctx, pid, false)
+}
+
+// InspectWithThreads inspects a single PID and optionally populates live per-TID scheduling and rule matches.
+func (d *Dispatcher) InspectWithThreads(ctx context.Context, pid int, includeThreads bool) (InspectResult, error) {
 	type inspectResp struct {
 		res InspectResult
 		err error
 	}
 	raw, err := d.doControl(ctx, func(_ context.Context) any {
-		r, e := d.inspectPID(pid)
+		r, e := d.inspectPID(pid, includeThreads)
 		return inspectResp{res: r, err: e}
 	})
 	if err != nil {
@@ -370,6 +377,20 @@ func (d *Dispatcher) TriggerResync(ctx context.Context) error {
 // DryRun evaluates the current system /proc state against cfg without issuing any syscalls.
 // Safe to call standalone (without Run) for `unfaird dry-run`.
 func DryRun(cfg *config.GlobalConfig, proc procfs.Reader, powerProfile string, selfPID int) (DryRunReport, error) {
+	return DryRunWithOptions(cfg, proc, nil, nil, powerProfile, selfPID, false)
+}
+
+// DryRunWithOptions evaluates the current system /proc state against cfg without issuing any mutating syscalls,
+// optionally populating per-thread inspection rows when includeThreads is true.
+func DryRunWithOptions(
+	cfg *config.GlobalConfig,
+	proc procfs.Reader,
+	topo *topology.Topology,
+	ops enforcer.SyscallOps,
+	powerProfile string,
+	selfPID int,
+	includeThreads bool,
+) (DryRunReport, error) {
 	if cfg == nil {
 		return DryRunReport{}, errors.New("dispatcher: config is required")
 	}
@@ -424,6 +445,11 @@ func DryRun(cfg *config.GlobalConfig, proc procfs.Reader, powerProfile string, s
 		CompositorStack: string(stack.Kind),
 	}
 
+	var inspector *enforcer.Enforcer
+	if includeThreads {
+		inspector = enforcer.New(proc, ops)
+	}
+
 	report := DryRunReport{
 		PowerProfile:         powerProfile,
 		PowerProfilesEnabled: powerEnabled,
@@ -434,14 +460,20 @@ func DryRun(cfg *config.GlobalConfig, proc procfs.Reader, powerProfile string, s
 	}
 	for _, item := range matched {
 		c := config.Resolve(cfg, item.profile, env)
-		if c.Scheduler.IsRT() && c.CompositorBoost && c.Priority > report.DesiredMaxRT {
-			report.DesiredMaxRT = c.Priority
+		if maxBoost := c.MaxBoostedRT(); maxBoost > report.DesiredMaxRT {
+			report.DesiredMaxRT = maxBoost
 		}
-		report.Entries = append(report.Entries, DryRunEntry{
+		entry := DryRunEntry{
 			PID:      item.identity.PID,
 			Identity: item.identity,
 			Contract: c,
-		})
+		}
+		if includeThreads && inspector != nil {
+			if rows, err := inspector.InspectThreads(item.identity.PID, buildInspectTarget(c, topo)); err == nil {
+				entry.Threads = rows
+			}
+		}
+		report.Entries = append(report.Entries, entry)
 	}
 	return report, nil
 }
@@ -647,7 +679,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		}
 		c := config.Resolve(d.cfg, mp.profile, env)
 
-		if c.Scheduler.IsRT() && env.ManualOverride == nil && !mp.rtReadyAt.IsZero() {
+		if c.HasRT() && env.ManualOverride == nil && !mp.rtReadyAt.IsZero() {
 			if remaining := mp.rtReadyAt.Sub(now); remaining > 0 {
 				c = clampContractForRTWarmup(c, mp.profile, remaining)
 				d.ensureWarmupTimer(pid, mp, remaining)
@@ -665,8 +697,8 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		}
 
 		desired[pid] = c
-		if c.Scheduler.IsRT() && c.CompositorBoost && c.Priority > desiredMaxRT {
-			desiredMaxRT = c.Priority
+		if maxBoost := c.MaxBoostedRT(); maxBoost > desiredMaxRT {
+			desiredMaxRT = maxBoost
 		}
 	}
 
@@ -681,7 +713,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		for _, pid := range remPIDs {
 			mp := d.toRemove[pid]
 			if mp.worker != nil {
-				if mp.applied && (mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll || d.enforcer.HasSavedNative(pid)) {
+				if mp.applied && (mp.current.HasRT() || mp.current.HasPinnedAffinity() || d.enforcer.HasSavedNative(pid)) {
 					revert := safeRevertContract(mp.profile.Name)
 					if err := mp.worker.UpdateContract(ctx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
 						d.logger.Warn("dispatcher: revert unmatched worker failed", "pid", pid, "error", err)
@@ -694,16 +726,17 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		}
 	}
 
-	// Phase 1B: Synchronously downgrade/exit any worker leaving RT or reducing its RT priority
-	// and wait for every ack BEFORE touching the compositor.
+	// Phase 1B: Synchronously downgrade/exit any worker leaving RT or reducing its max RT priority
+	// (across both process baseline policy and per-profile thread_rules) and wait for every ack
+	// BEFORE touching the compositor.
 	for _, pid := range pids {
 		mp := d.managed[pid]
 		want := desired[pid]
 		if mp.worker == nil || !mp.applied {
 			continue
 		}
-		leavingRT := mp.current.Scheduler.IsRT() && !want.Scheduler.IsRT()
-		loweringRT := mp.current.Scheduler.IsRT() && want.Scheduler.IsRT() && want.Priority < mp.current.Priority
+		leavingRT := mp.current.HasRT() && !want.HasRT()
+		loweringRT := mp.current.HasRT() && want.HasRT() && want.MaxRT() < mp.current.MaxRT()
 		if !leavingRT && !loweringRT {
 			continue
 		}
@@ -780,7 +813,7 @@ func (d *Dispatcher) gracefulShutdown() {
 		if mp.worker == nil || !mp.applied {
 			continue
 		}
-		if mp.current.Scheduler.IsRT() || mp.current.Affinity != topology.RoleAll || d.enforcer.HasSavedNative(pid) {
+		if mp.current.HasRT() || mp.current.HasPinnedAffinity() || d.enforcer.HasSavedNative(pid) {
 			revert := safeRevertContract(mp.profile.Name)
 			if err := mp.worker.UpdateContract(shutdownCtx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
 				d.logger.Warn("dispatcher: shutdown revert failed", "pid", pid, "error", err)
@@ -838,7 +871,7 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 	}
 }
 
-func (d *Dispatcher) inspectPID(pid int) (InspectResult, error) {
+func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, error) {
 	if mp, ok := d.managed[pid]; ok {
 		c := mp.current
 		var ws *worker.Status
@@ -846,7 +879,7 @@ func (d *Dispatcher) inspectPID(pid int) (InspectResult, error) {
 			st := mp.worker.Status()
 			ws = &st
 		}
-		return InspectResult{
+		res := InspectResult{
 			PID:         pid,
 			Identity:    mp.identity,
 			Matched:     true,
@@ -854,7 +887,13 @@ func (d *Dispatcher) inspectPID(pid int) (InspectResult, error) {
 			Managed:     true,
 			Contract:    &c,
 			Worker:      ws,
-		}, nil
+		}
+		if includeThreads {
+			if rows, err := d.enforcer.InspectThreads(pid, buildInspectTarget(c, d.topo)); err == nil {
+				res.Threads = rows
+			}
+		}
+		return res, nil
 	}
 
 	id, err := d.proc.ReadProcess(pid)
@@ -878,14 +917,33 @@ func (d *Dispatcher) inspectPID(pid int) (InspectResult, error) {
 		ManualOverride:  d.manualOverrideFor(pid, prof.Name),
 	}
 	c := config.Resolve(d.cfg, prof, env)
-	return InspectResult{
+	res := InspectResult{
 		PID:         pid,
 		Identity:    id,
 		Matched:     true,
 		ProfileName: prof.Name,
 		Managed:     false,
 		Contract:    &c,
-	}, nil
+	}
+	if includeThreads {
+		if rows, err := d.enforcer.InspectThreads(pid, buildInspectTarget(c, d.topo)); err == nil {
+			res.Threads = rows
+		}
+	}
+	return res, nil
+}
+
+func buildInspectTarget(c config.Contract, topo *topology.Topology) enforcer.ApplyTarget {
+	return enforcer.ApplyTarget{
+		Scheduler:        c.Scheduler,
+		Priority:         c.Priority,
+		Nice:             c.Nice,
+		AffinityRole:     c.Affinity,
+		RespectProtected: true,
+		ProtectedThreads: c.ProtectedThreads,
+		ThreadRules:      c.ThreadRules,
+		Topo:             topo,
+	}
 }
 
 func (d *Dispatcher) collectActiveTags() map[string]struct{} {
@@ -1023,21 +1081,59 @@ func (d *Dispatcher) handleWarmupTick(ctx context.Context, tick warmupTick) {
 	d.reconcile(ctx)
 }
 
-// clampContractForRTWarmup holds a newly started RT-eligible process in its non-RT general policy
-// (without SCHED_RESET_ON_FORK, affinity=all, compositor_boost=false) so native audio/RT threads
+// clampContractForRTWarmup holds a newly started RT-eligible process (including any RT rules
+// inside thread_rules or overridden protected_threads) in its non-RT general policy (without
+// SCHED_RESET_ON_FORK, affinity=all, compositor_boost=false) so native audio/RT threads
 // (e.g. PipeWire FF 83) can initialize without hitting Linux kernel EPERM from SCHED_RESET_ON_FORK.
 func clampContractForRTWarmup(c config.Contract, prof *config.Profile, remaining time.Duration) config.Contract {
 	before := c.Policy().String()
-	c.Priority = 0
-	if prof != nil && prof.General.Scheduler != "" && !prof.General.Scheduler.IsRT() {
-		c.Scheduler = prof.General.Scheduler
-		c.Nice = prof.General.NiceValue()
-	} else {
-		c.Scheduler = config.SchedOther
-		c.Nice = -20
+	if maxRT := c.MaxRT(); !c.Scheduler.IsRT() && maxRT > 0 {
+		before = fmt.Sprintf("%s (thread_rules maxRT=%d)", before, maxRT)
 	}
-	c.Affinity = topology.RoleAll
-	c.CompositorBoost = false
+
+	if c.Scheduler.IsRT() {
+		c.Priority = 0
+		if prof != nil && prof.General.Scheduler != "" && !prof.General.Scheduler.IsRT() {
+			c.Scheduler = prof.General.Scheduler
+			c.Nice = prof.General.NiceValue()
+		} else {
+			c.Scheduler = config.SchedOther
+			c.Nice = -20
+		}
+		c.Affinity = topology.RoleAll
+		c.CompositorBoost = false
+	}
+
+	clampRuleSlice := func(rules []config.ThreadRule) []config.ThreadRule {
+		if len(rules) == 0 {
+			return nil
+		}
+		out := make([]config.ThreadRule, len(rules))
+		for i := range rules {
+			r := rules[i].Clone()
+			if r.IsEnabled() && r.EffectiveAction() == config.ThreadActionApply && r.Policy != nil && r.Policy.Scheduler.IsRT() {
+				fallback := config.Policy{
+					Scheduler: config.SchedOther,
+					Affinity:  topology.RoleAll,
+				}
+				n := -20
+				if g := r.EffectiveGeneral(); g != nil && g.Scheduler != "" && !g.Scheduler.IsRT() {
+					fallback.Scheduler = g.Scheduler
+					n = g.NiceValue()
+				}
+				fallback.Nice = &n
+				cb := false
+				fallback.CompositorBoost = &cb
+				r.Policy = &fallback
+			}
+			out[i] = r
+		}
+		return out
+	}
+
+	c.ThreadRules = clampRuleSlice(c.ThreadRules)
+	c.ProtectedThreads = clampRuleSlice(c.ProtectedThreads)
+
 	delayMS := 0
 	if prof != nil {
 		delayMS = prof.RTDelayMS

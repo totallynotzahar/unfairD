@@ -7,6 +7,7 @@ import (
 
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/procfs"
+	"github.com/totallynotzahar/unfairD/internal/topology"
 )
 
 type syscallCall struct {
@@ -435,27 +436,27 @@ func TestProtectedThreadsMinPriorityProtectsRtkitRR20AndPipeWireWithoutBlockingF
 	ops := newMockSyscalls()
 	enf := New(proc, ops)
 	enf.SetSelfPID(9999)
-	rules := config.DefaultNativeThreads()
+	rules := config.DefaultProtectedThreads()
 
-	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 50}) {
+	if !IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 50}) {
 		t.Fatal("FIFO 50 should be protected by default min_priority=50")
 	}
-	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 83}) {
+	if !IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 83}) {
 		t.Fatal("FIFO 83 should be protected")
 	}
-	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 20}) {
+	if !IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 20}) {
 		t.Fatal("RR 20 (rtkit fallback) MUST be protected by default min_priority=2")
 	}
-	if !IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 2}) {
+	if !IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 2}) {
 		t.Fatal("RR 2 (native Audio) MUST be protected")
 	}
-	if IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 1}) {
+	if IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 1}) {
 		t.Fatal("FIFO 1 (managed osu!) MUST NOT be protected")
 	}
-	if IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 2}) {
+	if IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedFIFO, RTPriority: 2}) {
 		t.Fatal("FIFO 2 (managed sunshine) MUST NOT be protected")
 	}
-	if IsProtected(rules, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 1}) {
+	if IsProtected(rules, 8000, procfs.ThreadStat{Scheduler: config.SchedRR, RTPriority: 1}) {
 		t.Fatal("RR 1 MUST NOT be protected by min_priority=2")
 	}
 
@@ -464,7 +465,7 @@ func TestProtectedThreadsMinPriorityProtectsRtkitRR20AndPipeWireWithoutBlockingF
 		Priority:         1,
 		CPUs:             []int{0, 2, 4, 6},
 		RespectProtected: true,
-		ThreadRules:      rules,
+		ProtectedThreads: rules,
 	})
 	if err != nil {
 		t.Fatalf("ApplyProcess promote: %v", err)
@@ -482,7 +483,7 @@ func TestProtectedThreadsMinPriorityProtectsRtkitRR20AndPipeWireWithoutBlockingF
 	ops.calls = nil
 	changed, err := enf.ApplyThread(
 		procfs.ThreadStat{PID: 700, TID: 705, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 20},
-		ApplyTarget{Scheduler: config.SchedRR, Priority: 25, RespectProtected: false, ThreadRules: rules},
+		ApplyTarget{Scheduler: config.SchedRR, Priority: 25, RespectProtected: false, ProtectedThreads: rules},
 	)
 	if err != nil || !changed || len(ops.calls) != 1 {
 		t.Fatalf("RespectProtected=false should bypass native rules for compositor; changed=%v err=%v calls=%+v", changed, err, ops.calls)
@@ -508,12 +509,14 @@ func TestNativeThreadUserOverrideSnapshotAndRestore(t *testing.T) {
 	// User explicitly overrides native RR>=2 to FIFO 5 while keeping FIFO>=50 protected.
 	overrideRules := []config.ThreadRule{
 		{
+			Name:     "rt_audio_fifo",
 			Category: config.ThreadCategoryNative,
 			Label:    "PipeWire",
 			Match:    config.ThreadMatch{Scheduler: config.SchedFIFO, MinPriority: &minFIFO},
 			Action:   config.ThreadActionProtect,
 		},
 		{
+			Name:     "rt_audio_rr",
 			Category: config.ThreadCategoryNative,
 			Label:    "Audio custom priority",
 			Match:    config.ThreadMatch{Scheduler: config.SchedRR, MinPriority: &minRR},
@@ -526,7 +529,7 @@ func TestNativeThreadUserOverrideSnapshotAndRestore(t *testing.T) {
 		Scheduler:        config.SchedFIFO,
 		Priority:         1,
 		RespectProtected: true,
-		ThreadRules:      overrideRules,
+		ProtectedThreads: overrideRules,
 	})
 	if err != nil {
 		t.Fatalf("ApplyProcess override: %v", err)
@@ -564,7 +567,7 @@ func TestNativeThreadUserOverrideSnapshotAndRestore(t *testing.T) {
 		Scheduler:        config.SchedFIFO,
 		Priority:         1,
 		RespectProtected: true,
-		ThreadRules:      overrideRules,
+		ProtectedThreads: overrideRules,
 	})
 	if err != nil {
 		t.Fatalf("resync ApplyProcess: %v", err)
@@ -599,5 +602,192 @@ func TestNativeThreadUserOverrideSnapshotAndRestore(t *testing.T) {
 	}
 	if !restored9002 || !reverted9001 {
 		t.Fatalf("expected TID 9002 restored to native RR 2 and TID 9001 reverted to OTHER 0; calls=%+v", ops.calls)
+	}
+}
+
+func TestModel2A_OsuPerThreadSplitAndInspectThreads(t *testing.T) {
+	topo := &topology.Topology{
+		Hybrid:     true,
+		All:        []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+		PCoresAll:  []int{0, 1, 2, 3, 4, 5, 6, 7},
+		PCoresPhys: []int{0, 2, 4, 6},
+		ECores:     []int{8, 9, 10, 11},
+	}
+
+	const pid = 5000
+	proc := &mockProcReader{
+		threads: map[int][]procfs.ThreadStat{
+			pid: {
+				{PID: pid, TID: 5000, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0},               // main thread -> critical
+				{PID: pid, TID: 5001, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0},               // unnamed aux -> default bg!
+				{PID: pid, TID: 5002, Comm: "Draw (GameThrea", Scheduler: config.SchedOther, Nice: 0},    // critical
+				{PID: pid, TID: 5003, Comm: "Update (GameThr", Scheduler: config.SchedOther, Nice: 0},    // critical
+				{PID: pid, TID: 5004, Comm: "HID System Even", Scheduler: config.SchedOther, Nice: 0},    // critical
+				{PID: pid, TID: 5005, Comm: "Audio (GameThre", Scheduler: config.SchedOther, Nice: 0},    // critical (TS)
+				{PID: pid, TID: 5006, Comm: "Audio (GameThre", Scheduler: config.SchedRR, RTPriority: 2}, // protected native RR 2
+				{PID: pid, TID: 5007, Comm: "data-loop.0", Scheduler: config.SchedFIFO, RTPriority: 83},  // protected native FF 83
+				{PID: pid, TID: 5008, Comm: "osu!:disk$0", Scheduler: config.SchedBatch, Nice: 19},       // protected native BATCH
+				{PID: pid, TID: 5009, Comm: ".NET BGC", Scheduler: config.SchedOther, Nice: 0},           // gc -> OTHER -15 all
+				{PID: pid, TID: 5010, Comm: ".NET Finalizer", Scheduler: config.SchedOther, Nice: 0},     // gc -> OTHER -15 all
+				{PID: pid, TID: 5011, Comm: "Satori GC Worke", Scheduler: config.SchedOther, Nice: 0},    // gc -> OTHER -15 all
+				{PID: pid, TID: 5012, Comm: "osu!:sh0", Scheduler: config.SchedOther, Nice: 0},           // shader -> default bg OTHER -5 all
+				{PID: pid, TID: 5013, Comm: "ThreadedTaskSch", Scheduler: config.SchedOther, Nice: 0},    // default bg OTHER -5 all
+			},
+		},
+	}
+
+	ops := newMockSyscalls()
+	ops.rlimits[pid] = Rlimit{Cur: 200_000, Max: 200_000} // simulate rtkit 200ms limit
+	enf := New(proc, ops)
+	enf.SetSelfPID(99999)
+
+	isMain := true
+	n15 := -15
+	compTrue := true
+	critRule := config.ThreadRule{
+		Name:     "critical",
+		Category: config.ThreadCategoryCustom,
+		Label:    "Critical input & gameplay",
+		MatchAny: []config.ThreadMatch{
+			{MainThread: &isMain},
+			{CommRegex: `^(Draw \(GameThrea|Update \(GameThr|HID System Even|Audio \(GameThre)`},
+		},
+		Action: config.ThreadActionApply,
+		Policy: &config.Policy{
+			Scheduler:       config.SchedFIFO,
+			Priority:        1,
+			Affinity:        topology.RolePCoresPhys,
+			CompositorBoost: &compTrue,
+		},
+	}
+	if err := critRule.Compile(); err != nil {
+		t.Fatalf("compile critRule: %v", err)
+	}
+	gcRule := config.ThreadRule{
+		Name:     "gc",
+		Category: config.ThreadCategoryCustom,
+		Label:    "GC & Finalizer",
+		Match:    config.ThreadMatch{CommRegex: `^(\.NET BGC|\.NET Finalizer|Satori GC Worke)$`},
+		Action:   config.ThreadActionApply,
+		Policy:   &config.Policy{Scheduler: config.SchedOther, Nice: &n15, Affinity: topology.RoleAll},
+	}
+	if err := gcRule.Compile(); err != nil {
+		t.Fatalf("compile gcRule: %v", err)
+	}
+
+	target := ApplyTarget{
+		Scheduler:        config.SchedOther,
+		Nice:             -5,
+		CPUs:             topo.All,
+		AffinityRole:     topology.RoleAll,
+		RespectProtected: true,
+		ProtectedThreads: config.DefaultProtectedThreads(),
+		ThreadRules:      []config.ThreadRule{critRule, gcRule},
+		Topo:             topo,
+	}
+
+	res, err := enf.ApplyProcess(pid, target)
+	if err != nil {
+		t.Fatalf("ApplyProcess: %v", err)
+	}
+	if res.TotalThreads != 14 || res.SkippedProtected != 3 {
+		t.Fatalf("unexpected totals: %+v", res)
+	}
+
+	// Verify RLIMIT_RTTIME raised strictly BEFORE first RT SetScheduler call.
+	idxRlimit := -1
+	idxFirstRT := -1
+	for i, c := range ops.calls {
+		if c.Op == "setrlimit" && idxRlimit < 0 {
+			idxRlimit = i
+		}
+		if c.Op == "setscheduler" && c.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) && idxFirstRT < 0 {
+			idxFirstRT = i
+		}
+	}
+	if idxRlimit < 0 || idxFirstRT < 0 || idxRlimit >= idxFirstRT {
+		t.Fatalf("RLIMIT_RTTIME must be raised before thread_rules RT promotion (rlimit=%d, firstRT=%d)", idxRlimit, idxFirstRT)
+	}
+
+	// Check per-TID assignments.
+	schedByTID := make(map[int]uint32)
+	niceByTID := make(map[int]int)
+	cpusByTID := make(map[int][]int)
+	for _, c := range ops.calls {
+		switch c.Op {
+		case "setscheduler":
+			schedByTID[c.TID] = c.Policy
+		case "setpriority":
+			niceByTID[c.TID] = c.Nice
+		case "setaffinity":
+			cpusByTID[c.TID] = c.CPUs
+		}
+	}
+
+	// Critical TIDs (5000 main, 5002 Draw, 5003 Update, 5004 HID, 5005 Audio TS) -> FIFO 1 + p_cores_phys.
+	for _, tid := range []int{5000, 5002, 5003, 5004, 5005} {
+		if schedByTID[tid] != (procfs.SchedFIFO | procfs.SchedResetOnFork) {
+			t.Fatalf("critical TID %d expected FIFO|RESET_ON_FORK, got %v", tid, schedByTID[tid])
+		}
+		if !slices.Equal(cpusByTID[tid], topo.PCoresPhys) {
+			t.Fatalf("critical TID %d expected p_cores_phys %v, got %v", tid, topo.PCoresPhys, cpusByTID[tid])
+		}
+	}
+	// Protected native TIDs (5006 Audio RR 2, 5007 PipeWire FF 83, 5008 disk$0 BATCH) -> UNTOUCHED.
+	for _, tid := range []int{5006, 5007, 5008} {
+		if _, touched := schedByTID[tid]; touched {
+			t.Fatalf("protected native TID %d was unexpectedly rescheduled", tid)
+		}
+		if _, touched := niceByTID[tid]; touched {
+			t.Fatalf("protected native TID %d unexpectedly got setpriority", tid)
+		}
+	}
+	// GC/Finalizer TIDs (5009, 5010, 5011) -> OTHER -15, NEVER RT, NEVER p_cores_phys.
+	for _, tid := range []int{5009, 5010, 5011} {
+		if _, isRT := schedByTID[tid]; isRT {
+			t.Fatalf("GC TID %d must NOT enter RT, got %v", tid, schedByTID[tid])
+		}
+		if niceByTID[tid] != -15 {
+			t.Fatalf("GC TID %d expected nice -15, got %d", tid, niceByTID[tid])
+		}
+	}
+	// Background TIDs (5001 unnamed osu! aux TID!=PID, 5012 osu!:sh0, 5013 ThreadedTaskSch) -> OTHER -5!
+	for _, tid := range []int{5001, 5012, 5013} {
+		if _, isRT := schedByTID[tid]; isRT {
+			t.Fatalf("background TID %d must NOT enter RT", tid)
+		}
+		if niceByTID[tid] != -5 {
+			t.Fatalf("background TID %d expected nice -5, got %d", tid, niceByTID[tid])
+		}
+	}
+
+	// Verify group breakdown stats.
+	groupCounts := make(map[string]int)
+	for _, g := range res.Groups {
+		groupCounts[g.Kind+":"+g.Name] = g.Count
+	}
+	if groupCounts["rule:critical"] != 5 || groupCounts["rule:gc"] != 3 || groupCounts["default:default"] != 3 {
+		t.Fatalf("unexpected group counts: %+v (groups=%+v)", groupCounts, res.Groups)
+	}
+
+	// Verify read-only InspectThreads marks main thread and groups accurately.
+	rows, err := enf.InspectThreads(pid, target)
+	if err != nil {
+		t.Fatalf("InspectThreads: %v", err)
+	}
+	if len(rows) != 14 {
+		t.Fatalf("InspectThreads rows = %d, want 14", len(rows))
+	}
+	var foundMain, foundAux bool
+	for _, r := range rows {
+		if r.TID == 5000 && r.IsMain && r.Group == "critical" {
+			foundMain = true
+		}
+		if r.TID == 5001 && !r.IsMain && r.Group == "default" {
+			foundAux = true
+		}
+	}
+	if !foundMain || !foundAux {
+		t.Fatalf("InspectThreads did not distinguish main osu! (5000) vs aux osu! (5001): %+v", rows)
 	}
 }

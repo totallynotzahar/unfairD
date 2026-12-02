@@ -48,6 +48,7 @@ const (
 	WarnCompositorCeilingExceeded = "compositor_ceiling_exceeded"
 	WarnProfileNotFound           = "profile_not_found"
 	WarnUserProfileInvalid        = "user_profile_invalid"
+	WarnDeprecatedField           = "deprecated_field"
 )
 
 // ConfigWarning represents a non-fatal configuration diagnostic, fallback notice, or safety warning.
@@ -328,15 +329,32 @@ const (
 	ThreadActionApply ThreadAction = "apply"
 )
 
-// ThreadMatch defines matching criteria for a per-profile ThreadRule.
+// ThreadMatch defines matching criteria for a per-profile ThreadRule using logical AND
+// across all specified fields.
 type ThreadMatch struct {
 	Scheduler   Scheduler `json:"scheduler,omitempty"`
 	Priority    *int      `json:"priority,omitempty"`
 	MinPriority *int      `json:"min_priority,omitempty"`
 	Nice        *int      `json:"nice,omitempty"`
 	CommRegex   string    `json:"comm_regex,omitempty"`
+	MainThread  *bool     `json:"main_thread,omitempty"`
 
 	commRe *regexp.Regexp
+}
+
+// IsEmpty reports whether no selector criteria are configured on this ThreadMatch.
+func (m ThreadMatch) IsEmpty() bool {
+	return m.Scheduler == "" &&
+		m.Priority == nil &&
+		m.MinPriority == nil &&
+		m.Nice == nil &&
+		m.CommRegex == "" &&
+		m.MainThread == nil
+}
+
+// HasSelector reports whether at least one positive selector (scheduler, comm_regex, or main_thread) is set.
+func (m ThreadMatch) HasSelector() bool {
+	return m.Scheduler != "" || m.CommRegex != "" || m.MainThread != nil
 }
 
 // Clone returns a deep copy of ThreadMatch.
@@ -354,7 +372,21 @@ func (m ThreadMatch) Clone() ThreadMatch {
 		v := *m.Nice
 		cp.Nice = &v
 	}
+	if m.MainThread != nil {
+		v := *m.MainThread
+		cp.MainThread = &v
+	}
 	return cp
+}
+
+// Equal reports whether two ThreadMatch values have identical criteria.
+func (m ThreadMatch) Equal(other ThreadMatch) bool {
+	return m.Scheduler == other.Scheduler &&
+		m.CommRegex == other.CommRegex &&
+		equalIntPtr(m.Priority, other.Priority) &&
+		equalIntPtr(m.MinPriority, other.MinPriority) &&
+		equalIntPtr(m.Nice, other.Nice) &&
+		equalBoolPtr(m.MainThread, other.MainThread)
 }
 
 // Compile compiles CommRegex if set.
@@ -379,14 +411,63 @@ func (m ThreadMatch) MatchesComm(comm string) bool {
 	return m.commRe.MatchString(comm)
 }
 
-// ThreadRule is a unified per-profile rule covering native app-accelerated threads
-// (default action: "protect") and future per-thread rules ("custom").
+// ThreadRule is a per-profile rule used in both `protected_threads` (native app-accelerated
+// threads, defaulting to action: "protect") and `thread_rules` (custom tuned thread groups,
+// defaulting to action: "apply" with their own `general` + `power_plans` hierarchy).
 type ThreadRule struct {
-	Category ThreadCategory `json:"category,omitempty"`
-	Label    string         `json:"label,omitempty"`
-	Match    ThreadMatch    `json:"match"`
-	Action   ThreadAction   `json:"action,omitempty"`
-	Policy   *Policy        `json:"policy,omitempty"`
+	Name       string           `json:"name,omitempty"`
+	Category   ThreadCategory   `json:"category,omitempty"`
+	Label      string           `json:"label,omitempty"`
+	Enabled    *bool            `json:"enabled,omitempty"`
+	Match      ThreadMatch      `json:"match,omitempty"`
+	MatchAny   []ThreadMatch    `json:"match_any,omitempty"`
+	Action     ThreadAction     `json:"action,omitempty"`
+	General    *Policy          `json:"general,omitempty"`
+	PowerPlans PowerPlansConfig `json:"power_plans,omitempty"`
+	Policy     *Policy          `json:"policy,omitempty"` // Effective resolved policy in Contract (or shorthand alias for General).
+}
+
+// IsEnabled reports whether this rule is active (defaults to true).
+func (r ThreadRule) IsEnabled() bool {
+	if r.Enabled == nil {
+		return true
+	}
+	return *r.Enabled
+}
+
+// DisplayName returns a short human-readable identifier for CLI/UI output.
+func (r ThreadRule) DisplayName() string {
+	if r.Name != "" {
+		return r.Name
+	}
+	if r.Label != "" {
+		return r.Label
+	}
+	return "unnamed"
+}
+
+// Matchers returns the effective OR-list of matchers (MatchAny if non-empty, else [Match] if configured).
+func (r ThreadRule) Matchers() []ThreadMatch {
+	if len(r.MatchAny) > 0 {
+		return r.MatchAny
+	}
+	if !r.Match.IsEmpty() {
+		return []ThreadMatch{r.Match}
+	}
+	return nil
+}
+
+// Compile compiles all regexes in Match and MatchAny.
+func (r *ThreadRule) Compile() error {
+	if err := r.Match.Compile(); err != nil {
+		return err
+	}
+	for i := range r.MatchAny {
+		if err := r.MatchAny[i].Compile(); err != nil {
+			return fmt.Errorf("match_any[%d]: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // EffectiveCategory returns the rule's category (defaults to ThreadCategoryNative).
@@ -397,12 +478,25 @@ func (r ThreadRule) EffectiveCategory() ThreadCategory {
 	return r.Category
 }
 
-// EffectiveAction returns the rule's action (defaults to "apply" when Policy != nil, else "protect").
+// EffectiveGeneral returns the rule's baseline policy (General if set, else Policy shorthand).
+func (r ThreadRule) EffectiveGeneral() *Policy {
+	if r.General != nil {
+		return r.General
+	}
+	return r.Policy
+}
+
+// EffectiveAction returns the rule's action.
+// For native rules without policy: defaults to "protect".
+// For custom rules or any rule specifying General/Policy/PowerPlans: defaults to "apply".
 func (r ThreadRule) EffectiveAction() ThreadAction {
 	if r.Action != "" {
 		return r.Action
 	}
-	if r.Policy != nil {
+	if r.General != nil || r.Policy != nil || !r.PowerPlans.IsEmpty() {
+		return ThreadActionApply
+	}
+	if r.Category == ThreadCategoryCustom {
 		return ThreadActionApply
 	}
 	return ThreadActionProtect
@@ -411,10 +505,26 @@ func (r ThreadRule) EffectiveAction() ThreadAction {
 // Clone returns a deep copy of ThreadRule.
 func (r ThreadRule) Clone() ThreadRule {
 	cp := ThreadRule{
-		Category: r.Category,
-		Label:    r.Label,
-		Match:    r.Match.Clone(),
-		Action:   r.Action,
+		Name:       r.Name,
+		Category:   r.Category,
+		Label:      r.Label,
+		Match:      r.Match.Clone(),
+		Action:     r.Action,
+		PowerPlans: r.PowerPlans.Clone(),
+	}
+	if r.Enabled != nil {
+		v := *r.Enabled
+		cp.Enabled = &v
+	}
+	if len(r.MatchAny) > 0 {
+		cp.MatchAny = make([]ThreadMatch, len(r.MatchAny))
+		for i := range r.MatchAny {
+			cp.MatchAny[i] = r.MatchAny[i].Clone()
+		}
+	}
+	if r.General != nil {
+		p := r.General.Clone()
+		cp.General = &p
 	}
 	if r.Policy != nil {
 		p := r.Policy.Clone()
@@ -429,19 +539,37 @@ func EqualThreadRules(a, b []ThreadRule) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].EffectiveCategory() != b[i].EffectiveCategory() ||
+		if a[i].Name != b[i].Name ||
+			a[i].EffectiveCategory() != b[i].EffectiveCategory() ||
 			a[i].Label != b[i].Label ||
+			a[i].IsEnabled() != b[i].IsEnabled() ||
 			a[i].EffectiveAction() != b[i].EffectiveAction() ||
-			a[i].Match.Scheduler != b[i].Match.Scheduler ||
-			a[i].Match.CommRegex != b[i].Match.CommRegex ||
-			!equalIntPtr(a[i].Match.Priority, b[i].Match.Priority) ||
-			!equalIntPtr(a[i].Match.MinPriority, b[i].Match.MinPriority) ||
-			!equalIntPtr(a[i].Match.Nice, b[i].Match.Nice) ||
+			!equalThreadMatchers(a[i].Matchers(), b[i].Matchers()) ||
+			!equalPolicyPtr(a[i].General, b[i].General) ||
+			!equalPowerPlans(a[i].PowerPlans, b[i].PowerPlans) ||
 			!equalPolicyPtr(a[i].Policy, b[i].Policy) {
 			return false
 		}
 	}
 	return true
+}
+
+func equalThreadMatchers(a, b []ThreadMatch) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].Equal(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalPowerPlans(a, b PowerPlansConfig) bool {
+	return equalPolicyPtr(a.PowerSaver, b.PowerSaver) &&
+		equalPolicyPtr(a.Balanced, b.Balanced) &&
+		equalPolicyPtr(a.Performance, b.Performance)
 }
 
 func equalIntPtr(a, b *int) bool {
@@ -478,36 +606,44 @@ func equalPolicyPtr(a, b *Policy) bool {
 		equalBoolPtr(a.CompositorBoost, b.CompositorBoost)
 }
 
-// DefaultNativeThreads returns the standard per-profile native thread protection rules:
+// DefaultProtectedThreads returns the standard per-profile protected native thread rules:
 //   - SCHED_FIFO >= 50 (PipeWire data-loop FF 83/88, JACK, high-prio audio/IRQ)
 //   - SCHED_RR >= 2 (native audio/engine threads like osu! Audio RR 2 and rtkit RR 20)
-//   - SCHED_BATCH (shader compilers, disk I/O workers)
+//   - SCHED_BATCH (shader disk cache, trace, disk I/O workers)
 //
 // All default to action: "protect". Users can override any rule's action/policy in their
 // user profile; enforcer snapshots modified native threads so they restore cleanly on exit.
-func DefaultNativeThreads() []ThreadRule {
+func DefaultProtectedThreads() []ThreadRule {
 	minFIFO := 50
 	minRR := 2
 	return []ThreadRule{
 		{
+			Name:     "rt_audio_fifo",
 			Category: ThreadCategoryNative,
 			Label:    "PipeWire / JACK / high-prio RT audio",
 			Match:    ThreadMatch{Scheduler: SchedFIFO, MinPriority: &minFIFO},
 			Action:   ThreadActionProtect,
 		},
 		{
+			Name:     "rt_audio_rr",
 			Category: ThreadCategoryNative,
 			Label:    "Native RR audio / rtkit threads",
 			Match:    ThreadMatch{Scheduler: SchedRR, MinPriority: &minRR},
 			Action:   ThreadActionProtect,
 		},
 		{
+			Name:     "batch_workers",
 			Category: ThreadCategoryNative,
-			Label:    "Shader compilers / disk I/O workers",
+			Label:    "Shader disk cache / disk I/O workers",
 			Match:    ThreadMatch{Scheduler: SchedBatch},
 			Action:   ThreadActionProtect,
 		},
 	}
+}
+
+// DefaultNativeThreads is an alias for DefaultProtectedThreads.
+func DefaultNativeThreads() []ThreadRule {
+	return DefaultProtectedThreads()
 }
 
 // PowerPlansConfig holds per-power-plan policy overrides layered on top of Profile.General.
@@ -516,6 +652,11 @@ type PowerPlansConfig struct {
 	PowerSaver  *Policy `json:"power-saver,omitempty"`
 	Balanced    *Policy `json:"balanced,omitempty"`
 	Performance *Policy `json:"performance,omitempty"`
+}
+
+// IsEmpty reports whether no per-power-plan overrides are configured.
+func (pp PowerPlansConfig) IsEmpty() bool {
+	return pp.PowerSaver == nil && pp.Balanced == nil && pp.Performance == nil
 }
 
 // ForPlan returns the Policy patch configured for plan ("power-saver", "balanced", "performance"), or nil.
@@ -653,13 +794,14 @@ type Profile struct {
 	RTDelayMS     int               `json:"rt_delay_ms,omitempty"`
 	AnanicySync   *bool             `json:"ananicy_sync,omitempty"`
 	AnanicyNames  []string          `json:"ananicy_names,omitempty"`
-	Match         MatchSpec         `json:"match"`
-	Threads       []ThreadRule      `json:"threads,omitempty"`
-	General       Policy            `json:"general"`
-	PowerPlans    PowerPlansConfig  `json:"power_plans,omitempty"`
-	Overrides     []OverrideRule    `json:"overrides,omitempty"`
-	FieldSources  map[string]string `json:"field_sources,omitempty"`
-	Warnings      []ConfigWarning   `json:"warnings,omitempty"`
+	Match            MatchSpec         `json:"match"`
+	General          Policy            `json:"general"`
+	PowerPlans       PowerPlansConfig  `json:"power_plans,omitempty"`
+	ThreadRules      []ThreadRule      `json:"thread_rules,omitempty"`
+	ProtectedThreads []ThreadRule      `json:"protected_threads,omitempty"`
+	Overrides        []OverrideRule    `json:"overrides,omitempty"`
+	FieldSources     map[string]string `json:"field_sources,omitempty"`
+	Warnings         []ConfigWarning   `json:"warnings,omitempty"`
 }
 
 // IsEnabled reports whether the profile is active (defaults to true).

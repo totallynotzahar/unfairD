@@ -34,6 +34,11 @@ type Handler interface {
 	Override(ctx context.Context, target string, pol *config.Policy, clear bool) (OverrideResult, error)
 }
 
+// ThreadInspectHandler is an optional extension of Handler supporting per-thread inspection (`inspect --threads`).
+type ThreadInspectHandler interface {
+	InspectWithThreads(ctx context.Context, pid int, includeThreads bool) (dispatcher.InspectResult, error)
+}
+
 // Server listens on a Unix domain socket and dispatches JSON control requests.
 type Server struct {
 	socketPath string
@@ -202,7 +207,19 @@ func (s *Server) dispatch(ctx context.Context, req Request) Response {
 		if req.PID <= 0 {
 			return errorResponse(errors.New("inspect requires a positive pid"))
 		}
-		res, err := s.handler.Inspect(reqCtx, req.PID)
+		var (
+			res dispatcher.InspectResult
+			err error
+		)
+		if req.IncludeThreads {
+			if tih, ok := s.handler.(ThreadInspectHandler); ok {
+				res, err = tih.InspectWithThreads(reqCtx, req.PID, true)
+			} else {
+				res, err = s.handler.Inspect(reqCtx, req.PID)
+			}
+		} else {
+			res, err = s.handler.Inspect(reqCtx, req.PID)
+		}
 		if err != nil {
 			return errorResponse(err)
 		}

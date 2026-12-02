@@ -527,7 +527,7 @@ func TestPerProfileNativeThreadsDefaultAndOverrideAction(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
 	  enabled_profiles: ["custom-app"]
 	}`)
-	// Standalone user profile that omits `threads` -> inherits DefaultNativeThreads()!
+	// Standalone user profile that omits `protected_threads` -> inherits DefaultProtectedThreads()!
 	writeTestFile(t, filepath.Join(dir, "profiles", "user", "custom-app.hjson"), `{
 	  match: { comm_regex: "^myapp$" }
 	  general: { scheduler: "OTHER", nice: -15 }
@@ -538,29 +538,144 @@ func TestPerProfileNativeThreadsDefaultAndOverrideAction(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	prof := cfg.Profiles[0]
-	if len(prof.Threads) != 3 || prof.FieldSources["threads"] != "builtin" {
-		t.Fatalf("expected builtin 3 native thread rules, got %+v (src=%s)", prof.Threads, prof.FieldSources["threads"])
+	if len(prof.ProtectedThreads) != 3 || prof.FieldSources["protected_threads"] != "builtin" {
+		t.Fatalf("expected builtin 3 protected thread rules, got %+v (src=%s)", prof.ProtectedThreads, prof.FieldSources["protected_threads"])
 	}
 
-	// Now user explicitly overrides native RR rule with a policy (action inferred as "apply").
+	// Now user explicitly overrides native RR rule with a policy (action inferred as "apply"),
+	// merging onto the matching builtin rule while preserving the other 2 untouched protected rules!
 	writeTestFile(t, filepath.Join(dir, "profiles", "user", "custom-app.hjson"), `{
 	  match: { comm_regex: "^myapp$" }
 	  general: { scheduler: "OTHER", nice: -15 }
-	  threads: [
+	  protected_threads: [
 	    {
-	      category: "native"
+	      name: "rt_audio_rr"
 	      label: "Custom audio override"
-	      match: { scheduler: "RR", min_priority: 2 }
 	      policy: { scheduler: "FIFO", priority: 5 }
 	    }
 	  ]
 	}`)
 	cfg2, err := Load(filepath.Join(dir, "config.hjson"))
 	if err != nil {
-		t.Fatalf("Load custom threads: %v", err)
+		t.Fatalf("Load custom protected_threads: %v", err)
 	}
-	tr := cfg2.Profiles[0].Threads
-	if len(tr) != 1 || tr[0].EffectiveAction() != ThreadActionApply || tr[0].Policy == nil || tr[0].Policy.Scheduler != SchedFIFO || tr[0].Policy.Priority != 5 {
-		t.Fatalf("unexpected overridden native thread rule: %+v", tr)
+	tr := cfg2.Profiles[0].ProtectedThreads
+	if len(tr) != 3 {
+		t.Fatalf("expected user overlay to preserve all 3 protected_threads, got %+v", tr)
+	}
+	if tr[1].EffectiveAction() != ThreadActionApply || tr[1].General == nil || tr[1].General.Scheduler != SchedFIFO || tr[1].General.Priority != 5 {
+		t.Fatalf("unexpected overridden protected_threads[1]: %+v", tr[1])
+	}
+	if tr[0].EffectiveAction() != ThreadActionProtect || tr[2].EffectiveAction() != ThreadActionProtect {
+		t.Fatalf("untouched protected_threads should stay protect: %+v", tr)
+	}
+}
+
+func TestModel2A_ThreadRulesOverlayPowerPlansAndRTWarnings(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["game"]
+	  compositor: { enabled: true, scheduler: "RR", step: 2, xwayland_step: 1, max_priority: 45 }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "game.hjson"), `{
+	  match: { comm_regex: "^game$" }
+	  general: { scheduler: "OTHER", nice: -5, affinity: "all" }
+	  power_plans: {
+	    power-saver: { nice: 0 }
+	  }
+	  thread_rules: [
+	    {
+	      name: "critical"
+	      label: "Critical input & render"
+	      match_any: [
+	        { main_thread: true }
+	        { comm_regex: "^(Draw|Update)$" }
+	      ]
+	      general: { scheduler: "OTHER", nice: -20, affinity: "all" }
+	      power_plans: {
+	        power-saver: { nice: -5 }
+	        performance: { scheduler: "FIFO", priority: 1, affinity: "p_cores_phys", compositor_boost: true }
+	      }
+	    }
+	    {
+	      name: "gc"
+	      label: "GC & Finalizer"
+	      match: { comm_regex: "^\\.NET BGC$" }
+	      general: { scheduler: "OTHER", nice: -15, affinity: "all" }
+	      power_plans: {
+	        power-saver: { nice: -5 }
+	      }
+	    }
+	  ]
+	}`)
+	// User partially overrides ONLY critical's performance priority to 44 (triggering BOTH RT warnings)
+	// and disables gc cleanly via enabled: false.
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "game.hjson"), `{
+	  thread_rules: [
+	    {
+	      name: "critical"
+	      power_plans: {
+	        performance: { priority: 44 }
+	      }
+	    }
+	    {
+	      name: "gc"
+	      enabled: false
+	    }
+	  ]
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !hasWarningCode(cfg.Warnings, WarnRTAboveRecommended) {
+		t.Fatalf("expected rt_above_recommended warning for thread_rules.critical FIFO 44, got %+v", cfg.Warnings)
+	}
+	if !hasWarningCode(cfg.Warnings, WarnCompositorCeilingExceeded) {
+		t.Fatalf("expected compositor_ceiling_exceeded warning for thread_rules.critical FIFO 44 (+2 > 45), got %+v", cfg.Warnings)
+	}
+
+	prof := cfg.Profiles[0]
+	if len(prof.ThreadRules) != 2 {
+		t.Fatalf("expected 2 thread_rules after overlay, got %+v", prof.ThreadRules)
+	}
+	if len(prof.ThreadRules[0].MatchAny) != 2 || prof.ThreadRules[0].MatchAny[0].MainThread == nil || !*prof.ThreadRules[0].MatchAny[0].MainThread {
+		t.Fatalf("critical match_any should be inherited from defaults: %+v", prof.ThreadRules[0])
+	}
+	if prof.ThreadRules[1].IsEnabled() {
+		t.Fatal("expected gc thread_rule to be disabled by user override")
+	}
+
+	// Resolve in performance: process baseline OTHER -5 all; critical -> FIFO 44 p_cores_phys; gc skipped (disabled).
+	cPerf := Resolve(cfg, prof, EnvContext{PowerProfile: "performance", CompositorStack: "wayland"})
+	if cPerf.Scheduler != SchedOther || cPerf.Nice != -5 {
+		t.Fatalf("process baseline in performance = %+v, want OTHER -5", cPerf)
+	}
+	if !cPerf.HasRT() || cPerf.MaxRT() != 44 || cPerf.MaxBoostedRT() != 44 || !cPerf.HasPinnedAffinity() {
+		t.Fatalf("expected HasRT=true MaxRT=44 MaxBoostedRT=44 HasPinnedAffinity=true, got %+v", cPerf)
+	}
+	if len(cPerf.ThreadRules) != 1 || cPerf.ThreadRules[0].Name != "critical" || cPerf.ThreadRules[0].Policy.Priority != 44 {
+		t.Fatalf("resolved ThreadRules = %+v", cPerf.ThreadRules)
+	}
+
+	// Resolve in balanced: critical drops to its general OTHER -20 all -> HasRT=false!
+	cBal := Resolve(cfg, prof, EnvContext{PowerProfile: "balanced", CompositorStack: "wayland"})
+	if cBal.HasRT() || cBal.MaxBoostedRT() != 0 || cBal.HasPinnedAffinity() {
+		t.Fatalf("expected no RT / no pin in balanced, got %+v", cBal)
+	}
+	if cBal.ThreadRules[0].Policy.Scheduler != SchedOther || cBal.ThreadRules[0].Policy.NiceValue() != -20 {
+		t.Fatalf("critical in balanced = %+v, want OTHER -20", cBal.ThreadRules[0].Policy)
+	}
+
+	// Manual CLI override clears custom thread_rules so manual policy governs all non-protected threads.
+	n10 := -10
+	cManual := Resolve(cfg, prof, EnvContext{
+		PowerProfile:    "performance",
+		CompositorStack: "wayland",
+		ManualOverride:  &Policy{Scheduler: SchedOther, Nice: &n10, Affinity: topology.RoleAll},
+	})
+	if cManual.HasRT() || len(cManual.ThreadRules) != 0 {
+		t.Fatalf("manual override must clear RT thread_rules, got %+v", cManual)
 	}
 }

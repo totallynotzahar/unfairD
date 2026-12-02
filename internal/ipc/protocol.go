@@ -16,12 +16,13 @@ const (
 
 // Request is a single newline-delimited JSON RPC message from CLI to daemon.
 type Request struct {
-	Action     string         `json:"action"`
-	PID        int            `json:"pid,omitempty"`
-	ConfigPath string         `json:"config_path,omitempty"`
-	Target     string         `json:"target,omitempty"`
-	Policy     *config.Policy `json:"policy,omitempty"`
-	Clear      bool           `json:"clear,omitempty"`
+	Action         string         `json:"action"`
+	PID            int            `json:"pid,omitempty"`
+	IncludeThreads bool           `json:"include_threads,omitempty"`
+	ConfigPath     string         `json:"config_path,omitempty"`
+	Target         string         `json:"target,omitempty"`
+	Policy         *config.Policy `json:"policy,omitempty"`
+	Clear          bool           `json:"clear,omitempty"`
 }
 
 // Response is a single newline-delimited JSON RPC reply from daemon to CLI.

@@ -39,8 +39,14 @@ func (c *Client) Status(ctx context.Context) (dispatcher.DaemonStatus, error) {
 
 // Inspect queries how the running daemon classifies and schedules pid.
 func (c *Client) Inspect(ctx context.Context, pid int) (dispatcher.InspectResult, error) {
+	return c.InspectWithThreads(ctx, pid, false)
+}
+
+// InspectWithThreads queries how the running daemon classifies and schedules pid,
+// optionally including live per-TID scheduling and matched thread rule rows.
+func (c *Client) InspectWithThreads(ctx context.Context, pid int, includeThreads bool) (dispatcher.InspectResult, error) {
 	var out dispatcher.InspectResult
-	err := c.call(ctx, Request{Action: ActionInspect, PID: pid}, &out)
+	err := c.call(ctx, Request{Action: ActionInspect, PID: pid, IncludeThreads: includeThreads}, &out)
 	return out, err
 }
 

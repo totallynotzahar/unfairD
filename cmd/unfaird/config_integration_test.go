@@ -47,12 +47,15 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	vpn := findProf(config.ProcessIdentity{PID: 13, Comm: "sing-box", Exe: "/usr/bin/sing-box"})
 	moonlight := findProf(config.ProcessIdentity{PID: 14, Comm: "moonlight-qt", Exe: "/usr/bin/moonlight-qt"})
 
-	// Per-profile native thread protection lives inside each profile now.
-	if len(osu.Threads) != 3 ||
-		osu.Threads[0].Match.Scheduler != config.SchedFIFO || osu.Threads[0].Match.MinPriority == nil || *osu.Threads[0].Match.MinPriority != 50 ||
-		osu.Threads[1].Match.Scheduler != config.SchedRR || osu.Threads[1].Match.MinPriority == nil || *osu.Threads[1].Match.MinPriority != 2 ||
-		osu.Threads[2].Match.Scheduler != config.SchedBatch {
-		t.Fatalf("osu per-profile threads = %+v, want FIFO>=50 + RR>=2 + BATCH (native protect)", osu.Threads)
+	// Per-profile protected_threads and Model 2A thread_rules live inside osu.hjson.
+	if len(osu.ProtectedThreads) != 3 ||
+		osu.ProtectedThreads[0].Match.Scheduler != config.SchedFIFO || osu.ProtectedThreads[0].Match.MinPriority == nil || *osu.ProtectedThreads[0].Match.MinPriority != 50 ||
+		osu.ProtectedThreads[1].Match.Scheduler != config.SchedRR || osu.ProtectedThreads[1].Match.MinPriority == nil || *osu.ProtectedThreads[1].Match.MinPriority != 2 ||
+		osu.ProtectedThreads[2].Match.Scheduler != config.SchedBatch {
+		t.Fatalf("osu protected_threads = %+v, want FIFO>=50 + RR>=2 + BATCH", osu.ProtectedThreads)
+	}
+	if len(osu.ThreadRules) != 2 || osu.ThreadRules[0].Name != "critical" || osu.ThreadRules[1].Name != "gc" {
+		t.Fatalf("osu thread_rules = %+v, want [critical, gc]", osu.ThreadRules)
 	}
 
 	powerSaver := config.EnvContext{PowerProfile: "power-saver", CompositorStack: "wayland"}
@@ -64,21 +67,42 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		ActiveTags:      map[string]struct{}{"game": {}, "streaming": {}},
 	}
 
-	// osu!: rt_delay_ms=5000; power-saver -> OTHER -5 all; balanced -> OTHER -20 all; performance -> FIFO 1 p_cores_phys comp_boost=true
+	// osu! (Model 2A):
+	//   - background baseline: OTHER 0 (power-saver), OTHER -5 (balanced/performance)
+	//   - thread_rules[critical]: OTHER -5 (power-saver), OTHER -20 (balanced), FIFO 1 p_cores_phys comp_boost=true (performance)
+	//   - thread_rules[gc]: OTHER -5 (power-saver), OTHER -15 all (balanced/performance; NEVER RT)
 	if osu.RTDelayMS != 5000 {
 		t.Fatalf("osu rt_delay_ms = %d, want 5000", osu.RTDelayMS)
 	}
 	c := config.Resolve(cfg, osu, powerSaver)
-	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll || c.CompositorBoost {
+	if c.Scheduler != config.SchedOther || c.Nice != 0 || c.Affinity != topology.RoleAll || c.HasRT() {
 		t.Fatalf("osu power-saver = %+v", c)
 	}
+	if c.ThreadRules[0].Policy.NiceValue() != -5 || c.ThreadRules[1].Policy.NiceValue() != -5 {
+		t.Fatalf("osu power-saver thread_rules = %+v", c.ThreadRules)
+	}
 	c = config.Resolve(cfg, osu, balanced)
-	if c.Scheduler != config.SchedOther || c.Nice != -20 || c.Affinity != topology.RoleAll || c.CompositorBoost {
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll || c.HasRT() {
 		t.Fatalf("osu balanced = %+v", c)
 	}
+	if c.ThreadRules[0].Policy.Scheduler != config.SchedOther || c.ThreadRules[0].Policy.NiceValue() != -20 ||
+		c.ThreadRules[1].Policy.Scheduler != config.SchedOther || c.ThreadRules[1].Policy.NiceValue() != -15 {
+		t.Fatalf("osu balanced thread_rules = %+v", c.ThreadRules)
+	}
 	c = config.Resolve(cfg, osu, perf)
-	if c.Scheduler != config.SchedFIFO || c.Priority != 1 || c.Affinity != topology.RolePCoresPhys || !c.CompositorBoost {
-		t.Fatalf("osu performance = %+v", c)
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll {
+		t.Fatalf("osu performance baseline = %+v, want OTHER -5 all", c)
+	}
+	if !c.HasRT() || c.MaxRT() != 1 || c.MaxBoostedRT() != 1 || !c.HasPinnedAffinity() {
+		t.Fatalf("osu performance contract RT metrics = %+v, want HasRT=true MaxRT=1 MaxBoostedRT=1 Pinned=true", c)
+	}
+	critPol := c.ThreadRules[0].Policy
+	gcPol := c.ThreadRules[1].Policy
+	if critPol.Scheduler != config.SchedFIFO || critPol.Priority != 1 || critPol.Affinity != topology.RolePCoresPhys || critPol.CompositorBoost == nil || !*critPol.CompositorBoost {
+		t.Fatalf("osu performance critical rule = %+v, want FIFO 1 p_cores_phys comp_boost=true", critPol)
+	}
+	if gcPol.Scheduler != config.SchedOther || gcPol.NiceValue() != -15 || gcPol.Affinity != topology.RoleAll {
+		t.Fatalf("osu performance gc rule = %+v, want OTHER -15 all (no RT)", gcPol)
 	}
 
 	// sunshine: balanced -> OTHER -20 all; performance -> FIFO 2 all comp_boost=true (> osu! FIFO 1)

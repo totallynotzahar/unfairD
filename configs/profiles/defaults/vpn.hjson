@@ -14,27 +14,6 @@
     comm_regex: "^(sing-box|xray)$"
   }
 
-  threads: [
-    {
-      category: "native"
-      label: "PipeWire / JACK / high-prio RT audio"
-      match: { scheduler: "FIFO", min_priority: 50 }
-      action: "protect"
-    }
-    {
-      category: "native"
-      label: "Native RR audio / rtkit threads"
-      match: { scheduler: "RR", min_priority: 2 }
-      action: "protect"
-    }
-    {
-      category: "native"
-      label: "Shader compilers / disk I/O workers"
-      match: { scheduler: "BATCH" }
-      action: "protect"
-    }
-  ]
-
   general: {
     scheduler: "OTHER"
     nice: -15
@@ -57,6 +36,27 @@
         nice: -10
       }
       reason: "cap VPN nice to -10 while game or streaming workload is active"
+    }
+  ]
+
+  protected_threads: [
+    {
+      name: "rt_audio_fifo"
+      label: "PipeWire / JACK / high-prio RT audio"
+      match: { scheduler: "FIFO", min_priority: 50 }
+      action: "protect"
+    }
+    {
+      name: "rt_audio_rr"
+      label: "Native RR audio / rtkit threads"
+      match: { scheduler: "RR", min_priority: 2 }
+      action: "protect"
+    }
+    {
+      name: "batch_workers"
+      label: "Shader disk cache / disk I/O workers"
+      match: { scheduler: "BATCH" }
+      action: "protect"
     }
   ]
 }

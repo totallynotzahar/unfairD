@@ -58,11 +58,16 @@ Once your user is in the `unfaird` group (takes effect after re-login/reboot), I
 ### Live Daemon Control
 
 ```bash
-# Show live power profile, sensor status, compositor boost state, active tags, managed procs, and warnings
+# Show live dashboard: power profile, compositor boost ladder, active tags, managed procs & thread group breakdown
 unfaird status
 
-# Inspect how a specific PID is classified, resolved, and scheduled (with decision trace)
+# Live refreshing btop-style terminal monitor (Ctrl+C to exit; pass --pid for live per-thread table)
+unfaird watch
+unfaird watch --pid 1234 --interval 500ms
+
+# Inspect how a specific PID is classified, resolved, and scheduled (add --threads for live per-TID table)
 unfaird inspect --pid 1234
+unfaird inspect 1234 --threads
 
 # Reload HJSON configs + sync /etc/ananicy.d/ overrides (recommended after editing profiles or enabled_profiles)
 sudo systemctl reload unfaird
@@ -84,12 +89,12 @@ unfaird topology
 # List all discovered profiles across defaults/ and user/, and see which are enabled
 unfaird profile list --config /etc/unfaird/config.hjson
 
-# Show the final merged profile, field sources (default vs user vs builtin vs fallback), and warnings
+# Show the final merged profile (general, power_plans, thread_rules, protected_threads, field sources, warnings)
 unfaird profile show osu --config /etc/unfaird/config.hjson
 
-# Preview matched processes, resolved policies, traces, and warnings without modifying any PID
+# Preview matched processes, resolved policies, traces, and live thread-rule matches (--threads) without modifying any PID
 unfaird dry-run --config /etc/unfaird/config.hjson
-unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance
+unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance --threads
 
 # Preview automatic ananicy-cpp override files without writing to /etc/ananicy.d
 unfaird ananicy preview --config /etc/unfaird/config.hjson
@@ -98,7 +103,7 @@ unfaird ananicy preview --config /etc/unfaird/config.hjson
 unfaird version
 ```
 
-All inspection, profile, and status commands accept `--json` for scripting and GUI integration.
+All inspection, profile, and status commands accept `--json` for scripting and GUI integration, and `--no-color` (or `NO_COLOR=1`) to disable ANSI colors.
 
 ---
 
@@ -136,23 +141,27 @@ Every application profile owns its complete scheduling behavior directly (no hid
 
 > **Desktop without `power-profiles-daemon`?** Set `sensors: { power_profiles: { enabled: false } }` in `/etc/unfaird/config.hjson`, and every profile will run strictly on its `general` policy.
 
-### Example 1: Partially Overriding a Built-in Profile
+### Example 1: Partially Overriding a Built-in Profile (Including `thread_rules`)
 
-To tweak only `rt_delay_ms` and `performance.affinity` for `osu` (inheriting everything else from `profiles/defaults/osu.hjson`), create `/etc/unfaird/profiles/user/osu.hjson`:
+To tweak only `rt_delay_ms` and the `critical` thread group's `performance` affinity for `osu` (inheriting `match_any`, `gc`, `protected_threads`, and everything else from `profiles/defaults/osu.hjson`), create `/etc/unfaird/profiles/user/osu.hjson`:
 
 ```hjson
 {
   rt_delay_ms: 3000
-  power_plans: {
-    power-saver: "default"      # explicitly inherit from profiles/defaults/osu.hjson
-    performance: {
-      affinity: "p_cores_all"   # scheduler: FIFO, priority: 1, compositor_boost: true inherited
+  thread_rules: [
+    {
+      name: "critical"
+      power_plans: {
+        performance: {
+          affinity: "p_cores_all"   # scheduler: FIFO, priority: 1, compositor_boost: true inherited
+        }
+      }
     }
-  }
+  ]
 }
 ```
 
-### Example 2: Creating a Brand-New Custom Profile
+### Example 2: Creating a Brand-New Custom Profile (Model 2A: `thread_rules` + `protected_threads`)
 
 1. Create `/etc/unfaird/profiles/user/mygame.hjson`:
 
@@ -173,49 +182,61 @@ To tweak only `rt_delay_ms` and `performance.affinity` for `osu` (inheriting eve
     exclude_cmdline_regex: "(updater|crashpad|unfaird)"
   }
 
-  # Optional: omit `threads` to inherit default native thread protection (FIFO >= 50, RR >= 2, BATCH).
-  # Set `action: "apply"` + `policy` (or just `policy`) to override a native thread's priority;
-  # unfairD automatically snapshots and restores overridden native threads on revert/shutdown.
-  threads: [
+  # General baseline policy for all ordinary/background threads of this process
+  general: {
+    scheduler: "OTHER"
+    nice: -5
+    affinity: "all"
+  }
+
+  power_plans: {
+    power-saver: {
+      nice: 0
+    }
+  }
+
+  # Optional: special tuned thread groups (Model 2A Whitelist — each group has its own general + power_plans).
+  # Evaluated top-to-bottom AFTER `protected_threads`. Supports `match` (AND) or `match_any` (OR of ANDs)
+  # plus `main_thread: true` (TID == PID).
+  thread_rules: [
     {
-      category: "native"
+      name: "critical"
+      label: "Critical render & input"
+      match_any: [
+        { main_thread: true }
+        { comm_regex: "^(RenderThread|InputThread)$" }
+      ]
+      general: { scheduler: "OTHER", nice: -20, affinity: "all" }
+      power_plans: {
+        power-saver: { nice: -5 }
+        performance: { scheduler: "FIFO", priority: 1, affinity: "p_cores_phys", compositor_boost: true }
+      }
+    }
+  ]
+
+  # Optional: omit `protected_threads` to inherit default native thread protection (FIFO >= 50, RR >= 2, BATCH).
+  # Evaluated FIRST. Set `policy`/`general` (action: "apply") or `action: "inherit"` to override a native thread;
+  # unfairD automatically snapshots and restores overridden native threads on revert/shutdown.
+  protected_threads: [
+    {
+      name: "rt_audio_fifo"
       label: "PipeWire / JACK / high-prio RT audio"
       match: { scheduler: "FIFO", min_priority: 50 }
       action: "protect"
     }
     {
-      category: "native"
+      name: "rt_audio_rr"
       label: "Native RR audio / rtkit threads"
       match: { scheduler: "RR", min_priority: 2 }
       action: "protect"
     }
     {
-      category: "native"
-      label: "Shader compilers / disk I/O workers"
+      name: "batch_workers"
+      label: "Shader disk cache / disk I/O workers"
       match: { scheduler: "BATCH" }
       action: "protect"
     }
   ]
-
-  # General baseline policy (outside power_plans)
-  general: {
-    scheduler: "OTHER"
-    nice: -20
-    affinity: "all"
-  }
-
-  # Per-power-plan overrides on top of `general`
-  power_plans: {
-    power-saver: {
-      nice: -5
-    }
-    performance: {
-      scheduler: "FIFO"
-      priority: 1
-      affinity: "p_cores_phys"
-      compositor_boost: true
-    }
-  }
 }
 ```
 
@@ -246,9 +267,9 @@ Run `unfaird topology` to see the exact CPU masks resolved on your machine.
 
 ### Built-in Default Profiles (`configs/profiles/defaults/`)
 
-| Profile | Match | `general` (and `balanced`) | `power-saver` | `performance` / Context Override |
+| Profile | Match | `general` (and `balanced`) | `power-saver` | `performance` / Per-Thread & Context |
 | --- | --- | --- | --- | --- |
-| [`osu.hjson`](configs/profiles/defaults/osu.hjson) | `^osu!$` | `OTHER -20`, `all` | `nice -5` | `rt_delay_ms: 5000` warm-up, then `FIFO 1`, `p_cores_phys`, `compositor_boost: true` |
+| [`osu.hjson`](configs/profiles/defaults/osu.hjson) | `^osu!$` | Background: `OTHER -5`, `all`<br>`critical`: `OTHER -20`, `all`<br>`gc`: `OTHER -15`, `all` | Background: `nice 0`<br>`critical`/`gc`: `nice -5` | `rt_delay_ms: 5000` warm-up, then **only `critical`** (`main_thread`, `Draw`, `Update`, `HID*`, `libusb*`, `wl_event_thread`, `osu!:gdrv0`, game `Audio`, `alsa-pipewire`) → `FIFO 1`, `p_cores_phys`, `compositor_boost: true`; `gc` stays `OTHER -15 all`; `osu!:sh0` & background stay `OTHER -5 all` |
 | [`sunshine.hjson`](configs/profiles/defaults/sunshine.hjson) | `^sunshine$` | `OTHER -20`, `all` | `nice -5` | `FIFO 2`, `all`, `compositor_boost: true` (above `osu!`, below compositor) |
 | [`minecraft.hjson`](configs/profiles/defaults/minecraft.hjson) | `^java$` + Minecraft cmdline | `OTHER -15`, `all` | `nice -5` | Inherits `general` (no RT, no core pinning) |
 | [`moonlight.hjson`](configs/profiles/defaults/moonlight.hjson) | `^moonlight(-qt)?$` | `OTHER -15`, `all` | `nice -5` | Inherits `general` (no RT, no core pinning) |
@@ -278,7 +299,7 @@ Linux IRQ / driver kernel threads   FIFO 50+    (never exceed with heavy workloa
 * **Strict Live Hot-Swap & Shutdown Order:** Entering RT boosts the compositor (`EnsureBoost`) and raises `RLIMIT_RTTIME` strictly **before** promoting any workload thread. Leaving RT or stopping (`SIGINT`/`SIGTERM`) reverts all RT workloads (`SCHED_OTHER` clearing `SCHED_RESET_ON_FORK` → `setpriority` → `affinity: all`), restores any overridden native threads from their per-TID snapshots, restores `RLIMIT_RTTIME`, and only **then** restores compositor threads from their pre-boost per-TID snapshots.
 * **Cold-start RT warm-up (`rt_delay_ms`):** Holds newly launched RT profiles in non-RT `general` (without `SCHED_RESET_ON_FORK`) during initialization so PipeWire/BASS can claim native `FIFO 83` / `RR 2` audio threads without hitting Linux kernel `EPERM` and falling back to `rtkit` (`RR 20`). Already-running processes older than `rt_delay_ms` skip the delay on daemon restart/reload.
 * **Automatic `RLIMIT_RTTIME` guard (`prlimit64` + `CAP_SYS_RESOURCE`):** Raises `RLIMIT_RTTIME` (default `"10s"`, supports `0`/`"infinity"`) strictly before RT promotion so `rtkit`/PipeWire's 200ms limit never triggers kernel `SIGKILL` (exit 137), re-checks on rolling resyncs, and restores the original snapshot after RT exit.
-* **Per-Profile Native Thread Control (`threads`):** Defaults protect `FIFO >= 50`, `RR >= 2`, and `BATCH` (`category: "native"`, `action: "protect"`). If you explicitly override a native rule (`policy` / `action: "apply"` or `action: "inherit"`), `unfairD` snapshots the original native thread state and restores it on reload back to `protect`, unmatch, or daemon shutdown.
+* **Per-Profile `protected_threads` & `thread_rules`:** `protected_threads` is evaluated first and defaults to protecting `FIFO >= 50`, `RR >= 2`, and `BATCH` (`action: "protect"`). If you explicitly override a protected rule (`general`/`policy` or `action: "inherit"`), `unfairD` snapshots original native state and restores it on reload back to `protect`, unmatch, or shutdown. `thread_rules` lets profiles isolate latency-critical threads into RT while keeping GC, shader compilation, and runtime background pools in `SCHED_OTHER` across `all` cores.
 * **Hardcoded self-exclusion:** `unfaird` never touches its own PID/threads.
 
 ---

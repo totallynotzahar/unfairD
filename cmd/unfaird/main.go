@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +26,7 @@ import (
 	"github.com/totallynotzahar/unfairD/internal/procfs"
 	"github.com/totallynotzahar/unfairD/internal/sensors"
 	"github.com/totallynotzahar/unfairD/internal/topology"
+	"github.com/totallynotzahar/unfairD/internal/ui"
 )
 
 const (
@@ -62,6 +63,8 @@ func main() {
 		err = runDaemon(args)
 	case "status":
 		err = runStatus(args)
+	case "watch":
+		err = runWatch(args)
 	case "inspect":
 		err = runInspect(args)
 	case "reload":
@@ -92,8 +95,9 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Daemon & IPC control commands:")
 	fmt.Fprintln(os.Stderr, "  daemon     Run the adaptive CPU scheduler daemon")
-	fmt.Fprintln(os.Stderr, "  status     Query live daemon status over Unix socket")
-	fmt.Fprintln(os.Stderr, "  inspect    Inspect how the daemon classifies and schedules a PID")
+	fmt.Fprintln(os.Stderr, "  status     Show live daemon dashboard over Unix socket")
+	fmt.Fprintln(os.Stderr, "  watch      Live refreshing terminal monitor (btop-style; supports --pid)")
+	fmt.Fprintln(os.Stderr, "  inspect    Inspect how the daemon classifies and schedules a PID (--threads)")
 	fmt.Fprintln(os.Stderr, "  reload     Reload HJSON configuration live")
 	fmt.Fprintln(os.Stderr, "  override   Apply or clear a manual policy override for a profile or PID")
 }
@@ -103,6 +107,7 @@ func printUsage() {
 func runTopology(args []string) error {
 	fs := flag.NewFlagSet("topology", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output topology as JSON")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -115,19 +120,7 @@ func runTopology(args []string) error {
 		return printJSON(topo)
 	}
 
-	fmt.Printf("Detection method : %s\n", topo.DetectionMethod)
-	fmt.Printf("Hybrid CPU       : %v\n", topo.Hybrid)
-	fmt.Printf("all              : %s (%d CPUs)\n", topology.FormatCPUList(topo.All), len(topo.All))
-	fmt.Printf("p_cores_all      : %s (%d CPUs)\n", topology.FormatCPUList(topo.PCoresAll), len(topo.PCoresAll))
-	fmt.Printf("p_cores_phys     : %s (%d CPUs)\n", topology.FormatCPUList(topo.PCoresPhys), len(topo.PCoresPhys))
-	if len(topo.ECores) > 0 {
-		fmt.Printf("e_cores          : %s (%d CPUs)\n", topology.FormatCPUList(topo.ECores), len(topo.ECores))
-	} else {
-		fmt.Printf("e_cores          : none (falls back to all)\n")
-	}
-	for i, dom := range topo.L3Domains {
-		fmt.Printf("l3_domain[%d]     : %s\n", i, topology.FormatCPUList(dom))
-	}
+	ui.RenderTopology(os.Stdout, topo, ui.DefaultOptions(*noColor))
 	return nil
 }
 
@@ -135,7 +128,9 @@ func runDryRun(args []string) error {
 	fs := flag.NewFlagSet("dry-run", flag.ContinueOnError)
 	cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
 	powerProf := fs.String("power-profile", "", "override power profile (auto-detected via D-Bus if omitted)")
+	showThreads := fs.Bool("threads", false, "include read-only per-thread matching preview for matched processes")
 	asJSON := fs.Bool("json", false, "output dry-run report as JSON")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -155,7 +150,14 @@ func runDryRun(args []string) error {
 		}
 	}
 
-	report, err := dispatcher.DryRun(cfg, procfs.NewLinuxReader(), activePower, os.Getpid())
+	var topo *topology.Topology
+	var ops enforcer.SyscallOps
+	if *showThreads {
+		topo, _ = topology.Discover()
+		ops = enforcer.NewLinuxSyscalls()
+	}
+
+	report, err := dispatcher.DryRunWithOptions(cfg, procfs.NewLinuxReader(), topo, ops, activePower, os.Getpid(), *showThreads)
 	if err != nil {
 		return err
 	}
@@ -163,31 +165,7 @@ func runDryRun(args []string) error {
 		return printJSON(report)
 	}
 
-	fmt.Printf("Config           : %s (%d profiles active)\n", cfg.ConfigPath, len(cfg.Profiles))
-	fmt.Printf("Power profile    : %s (sensor_enabled=%v)\n", report.PowerProfile, report.PowerProfilesEnabled)
-	fmt.Printf("Compositor stack : %s\n", report.CompositorStack)
-	fmt.Printf("Active tags      : %s\n", formatListOrNone(report.ActiveTags))
-	fmt.Printf("Desired max RT   : %d\n", report.DesiredMaxRT)
-	fmt.Printf("Matched procs    : %d\n", len(report.Entries))
-	printWarnings(report.Warnings)
-
-	for _, entry := range report.Entries {
-		fmt.Printf("\n  PID %-6d %-16s profile=%-12s mode=%-7s -> %s (comp_boost=%v)\n",
-			entry.PID,
-			entry.Identity.Comm,
-			entry.Contract.ProfileName,
-			entry.Contract.WorkerMode,
-			entry.Contract.Policy().String(),
-			entry.Contract.CompositorBoost,
-		)
-		for _, step := range entry.Contract.Trace {
-			if step.Reason != "" {
-				fmt.Printf("      [%s] %s (%s)\n", step.Stage, step.Summary, step.Reason)
-			} else {
-				fmt.Printf("      [%s] %s\n", step.Stage, step.Summary)
-			}
-		}
-	}
+	ui.RenderDryRun(os.Stdout, cfg.ConfigPath, len(cfg.Profiles), report, ui.DefaultOptions(*noColor))
 	return nil
 }
 
@@ -334,6 +312,10 @@ func (h *daemonIPCHandler) Status(ctx context.Context) (dispatcher.DaemonStatus,
 
 func (h *daemonIPCHandler) Inspect(ctx context.Context, pid int) (dispatcher.InspectResult, error) {
 	return h.disp.Inspect(ctx, pid)
+}
+
+func (h *daemonIPCHandler) InspectWithThreads(ctx context.Context, pid int, includeThreads bool) (dispatcher.InspectResult, error) {
+	return h.disp.InspectWithThreads(ctx, pid, includeThreads)
 }
 
 func (h *daemonIPCHandler) Reload(ctx context.Context, configPath string) (ipc.ReloadResult, error) {
@@ -544,6 +526,7 @@ func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
 	asJSON := fs.Bool("json", false, "output status as JSON")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -559,43 +542,95 @@ func runStatus(args []string) error {
 		return printJSON(st)
 	}
 
-	fmt.Printf("Power profile    : %s (sensor_enabled=%v)\n", st.PowerProfile, st.PowerProfilesEnabled)
-	fmt.Printf("Compositor stack : %s (boosted=%v, maxRT=%d, compPrio=%d, xwayPrio=%d, tids=%d)\n",
-		st.CompositorStack,
-		st.Compositor.Boosted,
-		st.Compositor.CurrentMaxRT,
-		st.Compositor.CompositorPrio,
-		st.Compositor.XWaylandPrio,
-		st.Compositor.BoostedTIDCount,
-	)
-	fmt.Printf("Active tags      : %s\n", formatListOrNone(st.ActiveTags))
-	fmt.Printf("Resync count     : %d\n", st.ResyncCount)
-	fmt.Printf("Managed procs    : %d\n", len(st.Managed))
-	for _, w := range st.Managed {
-		warmupTag := ""
-		if w.Contract.IsRTWarmup() {
-			warmupTag = " [rt_warmup]"
-		}
-		fmt.Printf("  PID %-6d %-16s profile=%-12s -> %s%s (threads=%d updated=%d protected=%d)\n",
-			w.PID,
-			w.Identity.Comm,
-			w.Contract.ProfileName,
-			w.Contract.Policy().String(),
-			warmupTag,
-			w.LastResult.TotalThreads,
-			w.LastResult.UpdatedThreads,
-			w.LastResult.SkippedProtected,
-		)
-	}
-	printWarnings(st.Warnings)
+	ui.RenderStatus(os.Stdout, st, version, ui.DefaultOptions(*noColor))
 	return nil
+}
+
+func runWatch(args []string) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	interval := fs.Duration("interval", time.Second, "refresh interval (e.g. 500ms, 1s, 2s)")
+	pidFlag := fs.Int("pid", 0, "optional PID to watch live per-thread breakdown")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *interval < 150*time.Millisecond {
+		*interval = 150 * time.Millisecond
+	}
+
+	pid := *pidFlag
+	if pid == 0 && fs.NArg() > 0 {
+		parsed, err := strconv.Atoi(fs.Arg(0))
+		if err != nil {
+			return fmt.Errorf("invalid pid %q: %w", fs.Arg(0), err)
+		}
+		pid = parsed
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	opts := ui.DefaultOptions(*noColor)
+	client := ipc.NewClient(*sock)
+
+	// Use alternate screen buffer and hide cursor on interactive terminals.
+	if opts.Color {
+		fmt.Fprint(os.Stdout, "\x1b[?1049h\x1b[?25l")
+		defer fmt.Fprint(os.Stdout, "\x1b[?25h\x1b[?1049l")
+	}
+
+	renderFrame := func() {
+		reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		var buf bytes.Buffer
+		if opts.Color {
+			buf.WriteString("\x1b[H\x1b[2J")
+		}
+		// Refresh dynamic width on each frame in case terminal was resized.
+		frameOpts := ui.DefaultOptions(*noColor)
+		if pid > 0 {
+			res, err := client.InspectWithThreads(reqCtx, pid, true)
+			if err != nil {
+				fmt.Fprintf(&buf, "unfaird watch (PID %d): waiting for daemon (%v)\n", pid, err)
+			} else {
+				ui.RenderInspect(&buf, res, frameOpts)
+			}
+		} else {
+			st, err := client.Status(reqCtx)
+			if err != nil {
+				fmt.Fprintf(&buf, "unfaird watch: waiting for daemon (%v)\n", err)
+			} else {
+				ui.RenderStatus(&buf, st, version, frameOpts)
+			}
+		}
+		fmt.Fprintf(&buf, "Refreshing every %s  │  Ctrl+C to exit\n", interval.String())
+		_, _ = os.Stdout.Write(buf.Bytes())
+	}
+
+	renderFrame()
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sigCh:
+			return nil
+		case <-ticker.C:
+			renderFrame()
+		}
+	}
 }
 
 func runInspect(args []string) error {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
 	pidFlag := fs.Int("pid", 0, "PID to inspect")
+	showThreads := fs.Bool("threads", false, "include live per-thread table (TID, comm, current/target policy, matched group)")
 	asJSON := fs.Bool("json", false, "output inspection result as JSON")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -615,7 +650,7 @@ func runInspect(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	res, err := ipc.NewClient(*sock).Inspect(ctx, pid)
+	res, err := ipc.NewClient(*sock).InspectWithThreads(ctx, pid, *showThreads)
 	if err != nil {
 		return err
 	}
@@ -623,29 +658,7 @@ func runInspect(args []string) error {
 		return printJSON(res)
 	}
 
-	fmt.Printf("PID      : %d\n", res.PID)
-	fmt.Printf("Comm     : %s\n", res.Identity.Comm)
-	fmt.Printf("Exe      : %s\n", res.Identity.Exe)
-	fmt.Printf("Cmdline  : %s\n", res.Identity.Cmdline)
-	fmt.Printf("Matched  : %v\n", res.Matched)
-	if !res.Matched {
-		return nil
-	}
-	fmt.Printf("Profile  : %s (managed=%v)\n", res.ProfileName, res.Managed)
-	if res.Contract != nil {
-		fmt.Printf("Contract : %s (comp_boost=%v, mode=%s)\n",
-			res.Contract.Policy().String(),
-			res.Contract.CompositorBoost,
-			res.Contract.WorkerMode,
-		)
-		for _, step := range res.Contract.Trace {
-			if step.Reason != "" {
-				fmt.Printf("  [%s] %s (%s)\n", step.Stage, step.Summary, step.Reason)
-			} else {
-				fmt.Printf("  [%s] %s\n", step.Stage, step.Summary)
-			}
-		}
-	}
+	ui.RenderInspect(os.Stdout, res, ui.DefaultOptions(*noColor))
 	return nil
 }
 
@@ -791,6 +804,7 @@ func runProfile(args []string) error {
 		fs := flag.NewFlagSet("profile list", flag.ContinueOnError)
 		cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
 		asJSON := fs.Bool("json", false, "output profile list as JSON")
+		noColor := fs.Bool("no-color", false, "disable ANSI colors")
 		if err := fs.Parse(subArgs); err != nil {
 			return err
 		}
@@ -801,37 +815,19 @@ func runProfile(args []string) error {
 		if *asJSON {
 			return printJSON(cfg.AvailableProfiles)
 		}
-		fmt.Printf("Config   : %s\n", cfg.ConfigPath)
-		fmt.Printf("Profiles : %d available (%d enabled)\n", len(cfg.AvailableProfiles), len(cfg.Profiles))
-		for _, p := range cfg.AvailableProfiles {
-			state := "disabled"
-			if p.Enabled {
-				state = "enabled"
-			}
-			src := "default"
-			if p.HasDefault && p.HasUser {
-				src = "default+user"
-			} else if p.HasUser {
-				src = "user"
-			}
-			if p.Description != "" {
-				fmt.Printf("  %-14s [%-8s] (%-12s)  %s\n", p.Name, state, src, p.Description)
-			} else {
-				fmt.Printf("  %-14s [%-8s] (%-12s)\n", p.Name, state, src)
-			}
-		}
-		printWarnings(cfg.Warnings)
+		ui.RenderProfileList(os.Stdout, cfg.ConfigPath, len(cfg.Profiles), cfg.AvailableProfiles, cfg.Warnings, ui.DefaultOptions(*noColor))
 		return nil
 
 	case "show":
 		fs := flag.NewFlagSet("profile show", flag.ContinueOnError)
 		cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
 		asJSON := fs.Bool("json", false, "output merged profile as JSON")
+		noColor := fs.Bool("no-color", false, "disable ANSI colors")
 		if err := fs.Parse(subArgs); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: unfaird profile show [--config ...] [--json] <profile_name>")
+			return errors.New("usage: unfaird profile show [--config ...] [--json] [--no-color] <profile_name>")
 		}
 		name := fs.Arg(0)
 		cfg, err := config.Load(*cfgPath)
@@ -845,100 +841,12 @@ func runProfile(args []string) error {
 		if *asJSON {
 			return printJSON(prof)
 		}
-		fmt.Printf("Profile       : %s\n", prof.Name)
-		if prof.Description != "" {
-			fmt.Printf("Description   : %s\n", prof.Description)
-		}
-		fmt.Printf("Default file  : %s\n", emptyOrNone(prof.DefaultFile))
-		fmt.Printf("User override : %s\n", emptyOrNone(prof.UserFile))
-		fmt.Printf("Worker mode   : %s (debounce=%dms, resync=%dms, rt_delay=%dms)\n",
-			prof.WorkerMode, prof.DebounceMS, prof.ResyncMS, prof.RTDelayMS)
-		fmt.Printf("Tags          : %s\n", formatListOrNone(prof.Tags))
-		fmt.Printf("General       : %s\n", prof.General.String())
-		fmt.Printf("Power plans   :\n")
-		printPlanLine("power-saver", prof.PowerPlans.PowerSaver)
-		printPlanLine("balanced", prof.PowerPlans.Balanced)
-		printPlanLine("performance", prof.PowerPlans.Performance)
-		fmt.Printf("Threads (%d)  :\n", len(prof.Threads))
-		for i, tr := range prof.Threads {
-			label := tr.Label
-			if label == "" {
-				label = fmt.Sprintf("rule#%d", i)
-			}
-			extra := ""
-			if tr.EffectiveAction() == config.ThreadActionApply && tr.Policy != nil {
-				extra = " -> " + tr.Policy.String()
-			}
-			fmt.Printf("  [%s] %-7s %s (%s)%s\n", tr.EffectiveCategory(), tr.EffectiveAction(), label, formatThreadMatch(tr.Match), extra)
-		}
-		if len(prof.FieldSources) > 0 {
-			keys := make([]string, 0, len(prof.FieldSources))
-			for k := range prof.FieldSources {
-				keys = append(keys, k)
-			}
-			slices.Sort(keys)
-			fmt.Printf("Field sources :\n")
-			for _, k := range keys {
-				fmt.Printf("  %-32s : %s\n", k, prof.FieldSources[k])
-			}
-		}
-		printWarnings(prof.Warnings)
+		ui.RenderProfileShow(os.Stdout, prof, ui.DefaultOptions(*noColor))
 		return nil
 
 	default:
 		return fmt.Errorf("unknown profile subcommand %q (expected list or show)", sub)
 	}
-}
-
-func printPlanLine(plan string, p *config.Policy) {
-	if p == nil {
-		fmt.Printf("  %-12s : (inherits general)\n", plan)
-		return
-	}
-	var parts []string
-	if p.Scheduler != "" {
-		parts = append(parts, string(p.Scheduler))
-	}
-	if p.Priority != 0 {
-		parts = append(parts, fmt.Sprintf("prio=%d", p.Priority))
-	}
-	if p.Nice != nil {
-		parts = append(parts, fmt.Sprintf("nice=%d", *p.Nice))
-	}
-	if p.Affinity != "" {
-		parts = append(parts, fmt.Sprintf("affinity=%s", p.Affinity))
-	}
-	if p.CompositorBoost != nil {
-		parts = append(parts, fmt.Sprintf("comp_boost=%v", *p.CompositorBoost))
-	}
-	fmt.Printf("  %-12s : %s\n", plan, strings.Join(parts, " "))
-}
-
-func formatThreadMatch(m config.ThreadMatch) string {
-	var parts []string
-	if m.Scheduler != "" {
-		parts = append(parts, string(m.Scheduler))
-	}
-	if m.Priority != nil {
-		parts = append(parts, fmt.Sprintf("prio=%d", *m.Priority))
-	}
-	if m.MinPriority != nil {
-		parts = append(parts, fmt.Sprintf("prio>=%d", *m.MinPriority))
-	}
-	if m.Nice != nil {
-		parts = append(parts, fmt.Sprintf("nice=%d", *m.Nice))
-	}
-	if m.CommRegex != "" {
-		parts = append(parts, fmt.Sprintf("comm~%q", m.CommRegex))
-	}
-	return strings.Join(parts, " ")
-}
-
-func emptyOrNone(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return "none"
-	}
-	return s
 }
 
 func printWarnings(warnings []config.ConfigWarning) {
@@ -949,11 +857,4 @@ func printWarnings(warnings []config.ConfigWarning) {
 	for _, w := range warnings {
 		fmt.Printf("  WARN %s\n", w.String())
 	}
-}
-
-func formatListOrNone(items []string) string {
-	if len(items) == 0 {
-		return "none"
-	}
-	return strings.Join(items, ", ")
 }
