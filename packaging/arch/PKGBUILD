@@ -10,7 +10,6 @@ depends=()
 makedepends=('go')
 optdepends=(
   'power-profiles-daemon: automatic Live Hot-Swap on power profile changes'
-  'ananicy-cpp: automatic conflict avoidance via unfaird ananicy sync'
 )
 backup=(
   'etc/unfaird/config.hjson'

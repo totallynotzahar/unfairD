@@ -86,5 +86,13 @@ else
   sudo systemctl enable --now unfaird.service
 fi
 
+echo "==> Waiting for /run/unfaird/control.sock..."
+for _ in $(seq 1 30); do
+  if [ -S /run/unfaird/control.sock ]; then
+    break
+  fi
+  sleep 0.1
+done
+
 echo "==> Live unfairD status:"
 sudo unfaird status
