@@ -1,8 +1,9 @@
 # Recommended default profile for Sunshine game streaming host
 # Package-managed template — do not edit directly; override individual fields in ../user/sunshine.hjson.
 #
-# Performance uses FIFO 2 across all cores so Sunshine sits strictly above osu! (FIFO 1),
-# while the graphical compositor stays +2 above Sunshine (kwin_wayland RR 4 > Xwayland RR 3 > Sunshine FF 2).
+# Performance uses FIFO 3 across all cores so Sunshine sits strictly above both osu! Input (FIFO 2)
+# and osu! Gameplay (FIFO 1), while the graphical compositor stays +2 above Sunshine
+# (kwin_wayland RR 5 > Xwayland RR 4 > Sunshine FF 3 > osu! Input FF 2 > osu! Gameplay FF 1).
 {
   name: "sunshine"
   description: "Sunshine game streaming host"
@@ -29,7 +30,7 @@
     }
     performance: {
       scheduler: "FIFO"
-      priority: 2
+      priority: 3
       affinity: "all"
       compositor_boost: true
     }

@@ -143,14 +143,14 @@ Every application profile owns its complete scheduling behavior directly (no hid
 
 ### Example 1: Partially Overriding a Built-in Profile (Including `thread_rules`)
 
-To tweak only `rt_delay_ms` and the `critical` thread group's `performance` affinity for `osu` (inheriting `match_any`, `gc`, `protected_threads`, and everything else from `profiles/defaults/osu.hjson`), create `/etc/unfaird/profiles/user/osu.hjson`:
+To tweak only `rt_delay_ms` and the `gameplay` thread group's `performance` affinity for `osu` (inheriting `input`, `gc`, `protected_threads`, and everything else from `profiles/defaults/osu.hjson`), create `/etc/unfaird/profiles/user/osu.hjson`:
 
 ```hjson
 {
   rt_delay_ms: 3000
   thread_rules: [
     {
-      name: "critical"
+      name: "gameplay"
       power_plans: {
         performance: {
           affinity: "p_cores_all"   # scheduler: FIFO, priority: 1, compositor_boost: true inherited
@@ -269,8 +269,8 @@ Run `unfaird topology` to see the exact CPU masks resolved on your machine.
 
 | Profile | Match | `general` (and `balanced`) | `power-saver` | `performance` / Per-Thread & Context |
 | --- | --- | --- | --- | --- |
-| [`osu.hjson`](configs/profiles/defaults/osu.hjson) | `^osu!$` | Background: `OTHER -5`, `all`<br>`critical`: `OTHER -20`, `all`<br>`gc`: `OTHER -15`, `all` | Background: `nice 0`<br>`critical`/`gc`: `nice -5` | `rt_delay_ms: 5000` warm-up, then **only `critical`** (`main_thread`, `Draw`, `Update`, `HID*`, `libusb*`, `wl_event_thread`, `osu!:gdrv0`, game `Audio`, `alsa-pipewire`) → `FIFO 1`, `p_cores_phys`, `compositor_boost: true`; `gc` stays `OTHER -15 all`; `osu!:sh0` & background stay `OTHER -5 all` |
-| [`sunshine.hjson`](configs/profiles/defaults/sunshine.hjson) | `^sunshine$` | `OTHER -20`, `all` | `nice -5` | `FIFO 2`, `all`, `compositor_boost: true` (above `osu!`, below compositor) |
+| [`osu.hjson`](configs/profiles/defaults/osu.hjson) | `^osu!$` | Background: `OTHER -5`, `all`<br>`input`/`gameplay`: `OTHER -20`, `all`<br>`gc`: `OTHER -15`, `all` | Background: `nice 0`<br>`input`/`gameplay`/`gc`: `nice -5` | `rt_delay_ms: 5000` warm-up, then **`input`** (`main_thread`, `wl_event_thread`, `HID*`, `libusb*`) → `FIFO 2`, `p_cores_phys`; **`gameplay`** (`Draw`, `Update`, `osu!:gdrv0`, game `Audio`, `alsa-pipewire`) → `FIFO 1`, `p_cores_phys`; `gc` stays `OTHER -15 all`; `osu!:sh0` & background stay `OTHER -5 all` |
+| [`sunshine.hjson`](configs/profiles/defaults/sunshine.hjson) | `^sunshine$` | `OTHER -20`, `all` | `nice -5` | `FIFO 3`, `all`, `compositor_boost: true` (strictly above `osu! input FF 2` & `gameplay FF 1`, below compositor) |
 | [`minecraft.hjson`](configs/profiles/defaults/minecraft.hjson) | `^java$` + Minecraft cmdline | `OTHER -15`, `all` | `nice -5` | Inherits `general` (no RT, no core pinning) |
 | [`moonlight.hjson`](configs/profiles/defaults/moonlight.hjson) | `^moonlight(-qt)?$` | `OTHER -15`, `all` | `nice -5` | Inherits `general` (no RT, no core pinning) |
 | [`vpn.hjson`](configs/profiles/defaults/vpn.hjson) | `^(sing-box\|xray)$` (`oneshot`) | `OTHER -15`, `all` | `nice -5` | Capped to `OTHER -10` while `game` or `streaming` tags are active |

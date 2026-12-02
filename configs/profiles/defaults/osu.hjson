@@ -1,14 +1,20 @@
 # Recommended default profile for osu! (Lazer / Stable)
 # Package-managed template — do not edit directly; override individual fields in ../user/osu.hjson.
 #
-# Model 2A (Whitelist per-thread scheduling):
+# Model 2A (Whitelist per-thread scheduling with Input > Gameplay RT ladder):
 #   - `general` + `power_plans` sets the baseline for ALL ordinary/background threads of osu!
-#     (ThreadedTaskSch, .NET TP/JIT, osu!:sh0 shader compilation, APIAccess, Discord IPC, unnamed
-#     auxiliary threads, and any unknown threads added by future game updates).
+#     (ThreadedTaskSch, .NET TP/JIT, .NET Long Running, osu!:sh0 shader compilation, APIAccess,
+#     Discord IPC, unnamed auxiliary osu! threads, and any unknown threads added by future updates).
 #     They stay in SCHED_OTHER + affinity: all under scx_lavd (never pinned to P_HT siblings).
-#   - `thread_rules` isolates ONLY the latency-critical gameplay/input/render threads into
-#     FIFO 1 + p_cores_phys in `performance`, and keeps GC/Finalizer threads in OTHER -15 + all
-#     (never RT, never locked to e_cores).
+#   - `thread_rules` isolates critical threads into a 2-step RT hierarchy in `performance`:
+#       1. `input`    (FIFO 2, p_cores_phys): <4% CPU micro-quantum input chain (SDL main thread,
+#                     Wayland wl_event_thread, HID/libusb tablet driver). Sits 1 step above gameplay
+#                     so incoming pen/mouse packets immediately preempt heavy Draw/Update bursts
+#                     without waiting in a shared FIFO 1 queue on 4 physical P-cores.
+#       2. `gameplay` (FIFO 1, p_cores_phys): Draw, Update, Mesa GPU gdrv0, game Audio, alsa-pipewire.
+#       3. `gc`       (OTHER -15, all): .NET BGC / Finalizer / Satori GC workers (never RT, never e_cores).
+#   - Compositor automatically climbs strictly above max(RT): kwin_wayland RR 4 (+2), Xwayland RR 3 (+1)
+#     (or RR 5 / RR 4 when streaming with Sunshine at FIFO 3).
 #   - `protected_threads` is evaluated FIRST so native PipeWire FF 83, BASS Audio RR 2, and
 #     Mesa BATCH workers remain untouched unless explicitly overridden in ../user/osu.hjson.
 #
@@ -18,7 +24,7 @@
 #   - With compositor defaults (step=2, max_priority=45), keeping RT <= 43 lets kwin_wayland stay +2 above.
 {
   name: "osu"
-  description: "osu! (Lazer / Stable) — low-latency rhythm game with per-thread isolation"
+  description: "osu! (Lazer / Stable) — low-latency rhythm game (Input FF 2 > Gameplay FF 1)"
   priority_order: 100
   tags: ["game", "rt_sensitive"]
   worker_mode: "rolling"
@@ -57,12 +63,35 @@
   # Each group has its own `general` + `power_plans` overrides, just like the profile itself.
   thread_rules: [
     {
-      name: "critical"
-      label: "Critical input, render, gameplay & game audio"
+      name: "input"
+      label: "Input (critical: SDL main, Wayland events, HID/libusb)"
       match_any: [
         { main_thread: true }
-        { comm_regex: "^(Draw \\(GameThrea|Update \\(GameThr|HID System Even|HID Manager|libusb|wl_event_thread|osu!:gdrv0|Audio \\(GameThre|alsa-pipewire)" }
+        { comm_regex: "^(wl_event_thread|HID System Even|HID Manager|libusb)" }
       ]
+      general: {
+        scheduler: "OTHER"
+        nice: -20
+        affinity: "all"
+      }
+      power_plans: {
+        power-saver: {
+          nice: -5
+        }
+        performance: {
+          scheduler: "FIFO"
+          priority: 2
+          affinity: "p_cores_phys"
+          compositor_boost: true
+        }
+      }
+    }
+    {
+      name: "gameplay"
+      label: "Gameplay (critical: Draw, Update, GPU gdrv0, game audio)"
+      match: {
+        comm_regex: "^(Draw \\(GameThrea|Update \\(GameThr|osu!:gdrv0|Audio \\(GameThre|alsa-pipewire)"
+      }
       general: {
         scheduler: "OTHER"
         nice: -20
