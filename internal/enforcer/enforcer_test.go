@@ -761,13 +761,21 @@ func TestModel2A_OsuPerThreadSplitAndInspectThreads(t *testing.T) {
 		}
 	}
 
-	// Verify group breakdown stats.
+	// Verify group breakdown stats (including real native priorities on protected groups).
 	groupCounts := make(map[string]int)
+	groupPolicies := make(map[string]string)
 	for _, g := range res.Groups {
-		groupCounts[g.Kind+":"+g.Name] = g.Count
+		key := g.Kind + ":" + g.Name
+		groupCounts[key] = g.Count
+		groupPolicies[key] = g.Policy
 	}
 	if groupCounts["rule:critical"] != 5 || groupCounts["rule:gc"] != 3 || groupCounts["default:default"] != 3 {
 		t.Fatalf("unexpected group counts: %+v (groups=%+v)", groupCounts, res.Groups)
+	}
+	if groupPolicies["protected:rt_audio_fifo"] != "native (FIFO 83)" ||
+		groupPolicies["protected:rt_audio_rr"] != "native (RR 2)" ||
+		groupPolicies["protected:batch_workers"] != "native (BATCH nice=19)" {
+		t.Fatalf("expected live native priorities in protected groups, got %+v", groupPolicies)
 	}
 
 	// Verify read-only InspectThreads marks main thread and groups accurately.

@@ -316,7 +316,7 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 						}
 					}
 					res.SkippedProtected++
-					tracker.add(rule.DisplayName(), rule.Label, "protected", string(action), "native")
+					tracker.addNative(rule.DisplayName(), rule.Label, "protected", string(action), "native", formatNativeThreadSched(st))
 					continue
 
 				case config.ThreadActionInherit:
@@ -337,7 +337,7 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 					pol := effectiveRulePolicy(rule)
 					if pol == nil {
 						res.SkippedProtected++
-						tracker.add(rule.DisplayName(), rule.Label, "protected", string(config.ThreadActionProtect), "native")
+						tracker.addNative(rule.DisplayName(), rule.Label, "protected", string(config.ThreadActionProtect), "native", formatNativeThreadSched(st))
 						continue
 					}
 					if !hasSaved {
@@ -377,7 +377,7 @@ func (e *Enforcer) ApplyProcess(pid int, target ApplyTarget) (ApplyResult, error
 				switch action {
 				case config.ThreadActionProtect:
 					res.SkippedProtected++
-					tracker.add(rule.DisplayName(), rule.Label, "rule", string(action), "untouched")
+					tracker.addNative(rule.DisplayName(), rule.Label, "rule", string(action), "untouched", formatNativeThreadSched(st))
 					continue
 
 				case config.ThreadActionInherit:
@@ -496,7 +496,7 @@ func (e *Enforcer) InspectThreads(pid int, target ApplyTarget) ([]ThreadInspecti
 				row.Action = string(act)
 				switch act {
 				case config.ThreadActionProtect:
-					row.TargetPolicy = "native (protected)"
+					row.TargetPolicy = fmt.Sprintf("native (%s)", formatNativeThreadSched(st))
 				case config.ThreadActionInherit:
 					row.TargetPolicy = defaultPolSummary
 				case config.ThreadActionApply:
@@ -511,7 +511,7 @@ func (e *Enforcer) InspectThreads(pid int, target ApplyTarget) ([]ThreadInspecti
 				row.Action = string(act)
 				switch act {
 				case config.ThreadActionProtect:
-					row.TargetPolicy = "untouched (protected)"
+					row.TargetPolicy = fmt.Sprintf("untouched (%s)", formatNativeThreadSched(st))
 				case config.ThreadActionInherit:
 					row.TargetPolicy = defaultPolSummary
 				case config.ThreadActionApply:
@@ -632,14 +632,33 @@ func formatApplyTargetSummary(t ApplyTarget) string {
 	}.String()
 }
 
+func formatNativeThreadSched(st procfs.ThreadStat) string {
+	sched := st.Scheduler
+	if sched == "" {
+		sched = config.SchedOther
+	}
+	switch {
+	case sched.IsRT():
+		return fmt.Sprintf("%s %d", sched, st.RTPriority)
+	case sched == config.SchedOther || sched == config.SchedBatch:
+		return fmt.Sprintf("%s nice=%d", sched, st.Nice)
+	default:
+		return string(sched)
+	}
+}
+
 type groupTracker struct {
-	order []string
-	items map[string]*ThreadGroupStat
+	order       []string
+	items       map[string]*ThreadGroupStat
+	nativeBase  map[string]string
+	nativeSeen  map[string][]string
 }
 
 func newGroupTracker() *groupTracker {
 	return &groupTracker{
-		items: make(map[string]*ThreadGroupStat),
+		items:      make(map[string]*ThreadGroupStat),
+		nativeBase: make(map[string]string),
+		nativeSeen: make(map[string][]string),
 	}
 }
 
@@ -660,13 +679,28 @@ func (g *groupTracker) add(name, label, kind, action, policy string) {
 	}
 }
 
+func (g *groupTracker) addNative(name, label, kind, action, basePrefix, liveSched string) {
+	key := kind + ":" + name
+	g.add(name, label, kind, action, basePrefix)
+	g.nativeBase[key] = basePrefix
+	if liveSched != "" && !slices.Contains(g.nativeSeen[key], liveSched) {
+		g.nativeSeen[key] = append(g.nativeSeen[key], liveSched)
+	}
+}
+
 func (g *groupTracker) build() []ThreadGroupStat {
 	if len(g.order) == 0 {
 		return nil
 	}
 	out := make([]ThreadGroupStat, 0, len(g.order))
 	for _, key := range g.order {
-		out = append(out, *g.items[key])
+		st := *g.items[key]
+		if seen := g.nativeSeen[key]; len(seen) > 0 {
+			sorted := slices.Clone(seen)
+			slices.Sort(sorted)
+			st.Policy = fmt.Sprintf("%s (%s)", g.nativeBase[key], strings.Join(sorted, ", "))
+		}
+		out = append(out, st)
 	}
 	kindRank := func(k string) int {
 		switch k {
