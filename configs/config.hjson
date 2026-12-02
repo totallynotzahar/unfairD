@@ -17,6 +17,16 @@
   # Restored to original snapshot strictly AFTER all threads return to SCHED_OTHER.
   rt_time_limit: "10s"
 
+  # Automatic ananicy-cpp conflict avoidance:
+  # unfaird.service runs `unfaird ananicy sync` on start and reload to generate
+  # /etc/ananicy.d/99-unfaird-<id>.rules no-op overrides for all enabled profiles
+  # and managed compositors so ananicy-cpp never fights unfairD.
+  ananicy: {
+    enabled: true
+    rules_dir: "/etc/ananicy.d"
+    reload_bin: "ananicy-cpp"
+  }
+
   # Compositor State Machine ("Consumer > Producer"):
   # Automatically raises compositor threads strictly above max(RT) workloads,
   # and restores exact pre-boost per-TID snapshots once RT workloads exit.

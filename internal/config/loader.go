@@ -14,12 +14,14 @@ import (
 )
 
 const (
-	DefaultSocketPath  = "/run/unfaird/control.sock"
-	DefaultProfilesDir = "profiles.d"
-	DefaultLogLevel    = "info"
-	DefaultDebounceMS  = 100
-	DefaultResyncMS    = 1000
-	MaxSafeCompPrio    = 49 // Strictly below Linux IRQ kernel threads (FIFO 50).
+	DefaultSocketPath      = "/run/unfaird/control.sock"
+	DefaultProfilesDir     = "profiles.d"
+	DefaultLogLevel        = "info"
+	DefaultDebounceMS      = 100
+	DefaultResyncMS        = 1000
+	DefaultAnanicyRulesDir = "/etc/ananicy.d"
+	DefaultAnanicyBin      = "ananicy-cpp"
+	MaxSafeCompPrio        = 49 // Strictly below Linux IRQ kernel threads (FIFO 50).
 )
 
 // Load parses config.hjson and all *.hjson profiles in its profiles_dir.
@@ -65,6 +67,12 @@ func applyGlobalDefaultsAndValidate(cfg *GlobalConfig) error {
 	}
 	if cfg.RTTimeLimit == nil {
 		cfg.RTTimeLimit = &RTTimeLimit{Microseconds: DefaultRTTimeLimitUS}
+	}
+	if strings.TrimSpace(cfg.Ananicy.RulesDir) == "" {
+		cfg.Ananicy.RulesDir = DefaultAnanicyRulesDir
+	}
+	if strings.TrimSpace(cfg.Ananicy.ReloadBin) == "" {
+		cfg.Ananicy.ReloadBin = DefaultAnanicyBin
 	}
 
 	// Compositor defaults & validation.

@@ -1,4 +1,4 @@
-.PHONY: verify smoke build clean
+.PHONY: verify smoke build clean arch-pkg arch-install
 
 BINARY := ./bin/unfaird
 
@@ -11,9 +11,16 @@ verify:
 smoke: verify
 	$(BINARY) topology
 	$(BINARY) dry-run --config ./configs/config.hjson
+	$(BINARY) ananicy preview --config ./configs/config.hjson
 
 build:
 	CGO_ENABLED=0 go build -o $(BINARY) ./cmd/unfaird
 
+arch-pkg:
+	./packaging/arch/install.sh --pkg-only
+
+arch-install:
+	./packaging/arch/install.sh
+
 clean:
-	rm -rf ./bin
+	rm -rf ./bin ./dist

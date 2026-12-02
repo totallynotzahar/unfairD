@@ -2,8 +2,10 @@ package main
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/totallynotzahar/unfairD/internal/ananicy"
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/topology"
 )
@@ -97,5 +99,24 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	c = config.Resolve(cfg, moonlight, perf)
 	if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll || c.CompositorBoost {
 		t.Fatalf("moonlight = %+v", c)
+	}
+
+	// ananicy override plan covers compositor + all 5 sample profiles with expected names.
+	planned := ananicy.Plan(cfg)
+	if len(planned) != 6 {
+		t.Fatalf("expected 6 planned ananicy override files (compositor + 5 profiles), got %d: %+v", len(planned), planned)
+	}
+	byFile := make(map[string]ananicy.RuleFile, len(planned))
+	for _, rf := range planned {
+		byFile[rf.Filename] = rf
+	}
+	if !slices.Equal(byFile["99-unfaird-osu.rules"].Names, []string{"osu!", "osu!.exe"}) {
+		t.Fatalf("osu ananicy names = %v, want [osu! osu!.exe]", byFile["99-unfaird-osu.rules"].Names)
+	}
+	if !slices.Equal(byFile["99-unfaird-vpn.rules"].Names, []string{"sing-box", "xray"}) {
+		t.Fatalf("vpn ananicy names = %v, want [sing-box xray]", byFile["99-unfaird-vpn.rules"].Names)
+	}
+	if len(byFile["99-unfaird-compositor.rules"].Names) != len(ananicy.CompositorNames) {
+		t.Fatalf("compositor ananicy names = %v", byFile["99-unfaird-compositor.rules"].Names)
 	}
 }

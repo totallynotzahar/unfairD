@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/totallynotzahar/unfairD/internal/ananicy"
 	"github.com/totallynotzahar/unfairD/internal/compositor"
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/dispatcher"
@@ -52,6 +53,8 @@ func main() {
 		err = runTopology(args)
 	case "dry-run":
 		err = runDryRun(args)
+	case "ananicy":
+		err = runAnanicy(args)
 	case "daemon":
 		err = runDaemon(args)
 	case "status":
@@ -80,6 +83,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "Standalone commands (no daemon required):")
 	fmt.Fprintln(os.Stderr, "  topology   Inspect sysfs CPU topology and semantic core roles")
 	fmt.Fprintln(os.Stderr, "  dry-run    Evaluate config against live /proc without modifying any process")
+	fmt.Fprintln(os.Stderr, "  ananicy    Manage automatic ananicy-cpp overrides (preview | sync | clean)")
 	fmt.Fprintln(os.Stderr, "  version    Print unfaird version")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Daemon & IPC control commands:")
@@ -176,6 +180,134 @@ func runDryRun(args []string) error {
 		}
 	}
 	return nil
+}
+
+func runAnanicy(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: unfaird ananicy <preview|sync|clean> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "preview":
+		fs := flag.NewFlagSet("ananicy preview", flag.ContinueOnError)
+		cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+		asJSON := fs.Bool("json", false, "output planned files as JSON")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		planned := ananicy.Plan(cfg)
+		if *asJSON {
+			return printJSON(planned)
+		}
+		fmt.Printf("Ananicy sync enabled : %v\n", cfg.Ananicy.IsEnabled())
+		fmt.Printf("Target rules dir     : %s\n", cfg.Ananicy.RulesDir)
+		fmt.Printf("Planned override files: %d\n", len(planned))
+		for _, rf := range planned {
+			fmt.Printf("\n--- %s (%s) ---\n%s", rf.Filename, rf.SourceID, rf.Content)
+		}
+		return nil
+
+	case "sync":
+		fs := flag.NewFlagSet("ananicy sync", flag.ContinueOnError)
+		cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+		rulesDir := fs.String("rules-dir", "", "override ananicy rules directory (defaults to config ananicy.rules_dir)")
+		dryRun := fs.Bool("dry-run", false, "preview changes without writing files")
+		noReload := fs.Bool("no-reload", false, "do not invoke ananicy-cpp --reload")
+		quietAbsent := fs.Bool("quiet-if-absent", false, "succeed silently if the ananicy rules directory does not exist")
+		asJSON := fs.Bool("json", false, "output sync result as JSON")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		res, err := ananicy.Sync(cfg, ananicy.SyncOptions{
+			RulesDir:      *rulesDir,
+			DryRun:        *dryRun,
+			NoReload:      *noReload,
+			QuietIfAbsent: *quietAbsent,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(res)
+		}
+		printAnanicySyncResult(res)
+		return nil
+
+	case "clean":
+		fs := flag.NewFlagSet("ananicy clean", flag.ContinueOnError)
+		cfgPath := fs.String("config", defaultConfigPath, "optional path to config.hjson (used for rules_dir if present)")
+		rulesDir := fs.String("rules-dir", "", "override ananicy rules directory")
+		dryRun := fs.Bool("dry-run", false, "preview removals without deleting files")
+		noReload := fs.Bool("no-reload", false, "do not invoke ananicy-cpp --reload")
+		quietAbsent := fs.Bool("quiet-if-absent", false, "succeed silently if the ananicy rules directory does not exist")
+		asJSON := fs.Bool("json", false, "output clean result as JSON")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		targetDir := *rulesDir
+		reloadBin := config.DefaultAnanicyBin
+		if targetDir == "" {
+			if cfg, err := config.Load(*cfgPath); err == nil {
+				targetDir = cfg.Ananicy.RulesDir
+				reloadBin = cfg.Ananicy.ReloadBin
+			} else {
+				targetDir = config.DefaultAnanicyRulesDir
+			}
+		}
+		res, err := ananicy.Clean(targetDir, reloadBin, ananicy.SyncOptions{
+			DryRun:        *dryRun,
+			NoReload:      *noReload,
+			QuietIfAbsent: *quietAbsent,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(res)
+		}
+		printAnanicySyncResult(res)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown ananicy subcommand %q (expected preview, sync, or clean)", sub)
+	}
+}
+
+func printAnanicySyncResult(res ananicy.SyncResult) {
+	if res.DirAbsent {
+		fmt.Printf("ananicy rules dir %s not found; skipping.\n", res.RulesDir)
+		return
+	}
+	mode := "Synced"
+	if res.DryRun {
+		mode = "Dry-run"
+	}
+	fmt.Printf("%s %s: created=%d updated=%d unchanged=%d removed=%d\n",
+		mode, res.RulesDir, len(res.Created), len(res.Updated), len(res.Unchanged), len(res.Removed))
+	if len(res.Created) > 0 {
+		fmt.Printf("  created  : %s\n", strings.Join(res.Created, ", "))
+	}
+	if len(res.Updated) > 0 {
+		fmt.Printf("  updated  : %s\n", strings.Join(res.Updated, ", "))
+	}
+	if len(res.Removed) > 0 {
+		fmt.Printf("  removed  : %s\n", strings.Join(res.Removed, ", "))
+	}
+	if res.Reloaded {
+		fmt.Printf("  reload   : ananicy-cpp reloaded\n")
+	} else if res.ReloadSkipped != "" {
+		fmt.Printf("  reload   : skipped (%s)\n", res.ReloadSkipped)
+	}
 }
 
 // --- Daemon ---

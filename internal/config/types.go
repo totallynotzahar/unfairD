@@ -239,6 +239,22 @@ func (c CompositorConfig) IsEnabled() bool {
 	return *c.Enabled
 }
 
+// AnanicyConfig configures automatic ananicy-cpp no-op override synchronization
+// (/etc/ananicy.d/99-unfaird-<id>.rules) so ananicy-cpp does not fight unfairD.
+type AnanicyConfig struct {
+	Enabled   *bool  `json:"enabled,omitempty"`
+	RulesDir  string `json:"rules_dir,omitempty"`
+	ReloadBin string `json:"reload_bin,omitempty"`
+}
+
+// IsEnabled reports whether automatic ananicy-cpp override syncing is enabled (defaults to true).
+func (a AnanicyConfig) IsEnabled() bool {
+	if a.Enabled == nil {
+		return true
+	}
+	return *a.Enabled
+}
+
 // Condition matches environment context using logical AND across all specified fields.
 type Condition struct {
 	PowerProfile   []string `json:"power_profile,omitempty"`
@@ -291,6 +307,8 @@ type Profile struct {
 	DebounceMS    int            `json:"debounce_ms,omitempty"`
 	ResyncMS      int            `json:"resync_ms,omitempty"`
 	RTDelayMS     int            `json:"rt_delay_ms,omitempty"`
+	AnanicySync   *bool          `json:"ananicy_sync,omitempty"`
+	AnanicyNames  []string       `json:"ananicy_names,omitempty"`
 	Match         MatchSpec      `json:"match"`
 	Base          Policy         `json:"base"`
 	Overrides     []OverrideRule `json:"overrides,omitempty"`
@@ -304,12 +322,21 @@ func (p *Profile) IsEnabled() bool {
 	return *p.Enabled
 }
 
+// AnanicySyncEnabled reports whether unfaird should generate an ananicy-cpp override for this profile (defaults to true).
+func (p *Profile) AnanicySyncEnabled() bool {
+	if p.AnanicySync == nil {
+		return true
+	}
+	return *p.AnanicySync
+}
+
 // GlobalConfig represents the root config.hjson along with all loaded profiles.
 type GlobalConfig struct {
 	SocketPath       string                `json:"socket_path,omitempty"`
 	ProfilesDir      string                `json:"profiles_dir,omitempty"`
 	LogLevel         string                `json:"log_level,omitempty"`
 	RTTimeLimit      *RTTimeLimit          `json:"rt_time_limit,omitempty"`
+	Ananicy          AnanicyConfig         `json:"ananicy,omitempty"`
 	Compositor       CompositorConfig      `json:"compositor,omitempty"`
 	ProtectedThreads []ProtectedThreadRule `json:"protected_threads,omitempty"`
 	GlobalCaps       []GlobalCap           `json:"global_caps,omitempty"`

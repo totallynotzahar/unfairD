@@ -1,0 +1,53 @@
+# Maintainer: totallynotzahar <https://github.com/totallynotzahar/unfairD>
+pkgname=unfaird
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Context-aware event-driven Linux CPU scheduler daemon with safe Real-Time and Live Hot-Swap"
+arch=('x86_64' 'aarch64')
+url="https://github.com/totallynotzahar/unfairD"
+license=('custom')
+depends=()
+makedepends=('go')
+optdepends=(
+  'power-profiles-daemon: automatic Live Hot-Swap on power profile changes'
+  'ananicy-cpp: automatic conflict avoidance via unfaird ananicy sync'
+)
+backup=(
+  'etc/unfaird/config.hjson'
+  'etc/unfaird/profiles.d/minecraft.hjson'
+  'etc/unfaird/profiles.d/moonlight.hjson'
+  'etc/unfaird/profiles.d/osu.hjson'
+  'etc/unfaird/profiles.d/sunshine.hjson'
+  'etc/unfaird/profiles.d/vpn.hjson'
+)
+options=('!lto' '!debug')
+install=unfaird.install
+source=("${pkgname}-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CGO_ENABLED=0
+  export GOFLAGS="-trimpath -mod=readonly"
+  go build -ldflags="-s -w" -o ./bin/unfaird ./cmd/unfaird
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  CGO_ENABLED=0 go test -count=1 ./...
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -Dm755 ./bin/unfaird "${pkgdir}/usr/bin/unfaird"
+
+  install -Dm644 ./packaging/systemd/unfaird.service "${pkgdir}/usr/lib/systemd/system/unfaird.service"
+  install -Dm644 ./packaging/systemd/unfaird.sysusers "${pkgdir}/usr/lib/sysusers.d/unfaird.conf"
+  install -Dm644 ./packaging/systemd/unfaird.tmpfiles "${pkgdir}/usr/lib/tmpfiles.d/unfaird.conf"
+
+  install -Dm644 ./configs/config.hjson "${pkgdir}/etc/unfaird/config.hjson"
+  install -Dm644 ./configs/profiles.d/*.hjson -t "${pkgdir}/etc/unfaird/profiles.d/"
+
+  install -Dm644 ./README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

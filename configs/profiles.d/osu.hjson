@@ -14,6 +14,8 @@
   # without hitting kernel EPERM from SCHED_RESET_ON_FORK and falling back to rtkit (RR 20 / 200ms).
   # Already-running osu! processes older than 5s skip this delay on daemon restart/reload.
   rt_delay_ms: 5000
+  # Extra process names (in addition to match.comm_regex) neutralized in ananicy-cpp.
+  ananicy_names: ["osu!.exe"]
 
   match: {
     comm_regex: "^osu!$"

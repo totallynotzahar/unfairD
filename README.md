@@ -38,6 +38,13 @@ make smoke
 ./bin/unfaird dry-run --config ./configs/config.hjson
 ./bin/unfaird dry-run --config ./configs/config.hjson --power-profile performance
 
+# Preview automatic ananicy-cpp override files without modifying /etc/ananicy.d
+./bin/unfaird ananicy preview --config ./configs/config.hjson
+
+# Sync / clean managed /etc/ananicy.d/99-unfaird-*.rules overrides (run automatically by unfaird.service)
+sudo unfaird ananicy sync --config /etc/unfaird/config.hjson
+sudo unfaird ananicy clean
+
 # Print version
 ./bin/unfaird version
 ```
@@ -76,7 +83,21 @@ All inspection/status commands support `--json` for scripting.
 
 Policy resolution follows a deterministic 3-layer pipeline: `Base → Context Overrides (ordered by specificity) → Global Caps` (caps never elevate weaker policies; the strictest cap wins). Fields inside `match` evaluate with logical **AND**.
 
-## Systemd Installation
+## Installation
+
+### Arch Linux / CachyOS (Recommended — Native `pacman` Package)
+
+Build and install `unfaird` as a standard `pacman` package (automatically provisions user/group `unfaird`, protects `/etc/unfaird/*` via `backup=()`, enables `unfaird.service`, syncs `/etc/ananicy.d/99-unfaird-*.rules` if `ananicy-cpp` is installed, and removes cleanly via `sudo pacman -Rns unfaird`):
+
+```bash
+# One-command build, pacman install, group setup, and systemd enable
+make arch-install
+
+# Or build the .pkg.tar.zst package into ./dist/arch/ without installing
+make arch-pkg
+```
+
+### Manual Systemd Installation (Other Distros)
 
 ```bash
 sudo install -Dm755 ./bin/unfaird /usr/bin/unfaird
@@ -98,6 +119,6 @@ sudo systemctl enable --now unfaird.service
 ```
 
 > **Notes on conflicting tools:**
-> * **`ananicy-cpp`:** If `ananicy-cpp` is active, stop it or add a high-priority override file (e.g. `/etc/ananicy.d/99-unfaird.rules` with empty `{ "name": "..." }` entries for `osu!`, `kwin_wayland`, `Xwayland`, `Xorg`, etc.) so both daemons do not fight over thread priorities.
+> * **`ananicy-cpp`:** Handled **automatically** — `unfaird.service` runs `unfaird ananicy sync` on start and reload (`ExecStartPre=+-` / `ExecReload=+-`, keeping the daemon itself strictly confined under `ProtectSystem=strict`) to generate `/etc/ananicy.d/99-unfaird-<id>.rules` no-op overrides for all enabled profiles and managed compositors, and reloads `ananicy-cpp` only when files change. Hand-written files lacking `# unfaird-managed: true` are never touched.
 > * **`gamemoded` / `gamemodeauto`:** Do not wrap `unfaird`-managed games (such as `osu!`) with `gamemoderun` / `gamemodeauto`, as `gamemoded` independently pins CPU affinity and alters priorities/governors.
 > * **`rtkit-daemon` / `RLIMIT_RTTIME`:** Modern audio-using processes (PipeWire/PulseAudio) set `RLIMIT_RTTIME=200ms` via `rtkit`. `unfaird` handles this automatically via `rt_time_limit` (default `"10s"`, requires `CAP_SYS_RESOURCE`, included in `unfaird.service`).

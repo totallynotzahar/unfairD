@@ -10,7 +10,13 @@ User=unfaird
 Group=unfaird
 RuntimeDirectory=unfaird
 RuntimeDirectoryMode=0750
+# Automatically create/update /etc/ananicy.d/99-unfaird-*.rules on service start & reload.
+# '+' elevates ONLY this brief helper so the long-running unfaird daemon stays strictly
+# confined under User=unfaird + ProtectSystem=strict; '-' keeps start/reload non-fatal
+# if ananicy-cpp is not installed.
+ExecStartPre=+-/usr/bin/unfaird ananicy sync --config /etc/unfaird/config.hjson --quiet-if-absent
 ExecStart=/usr/bin/unfaird daemon --config /etc/unfaird/config.hjson
+ExecReload=+-/usr/bin/unfaird ananicy sync --config /etc/unfaird/config.hjson --quiet-if-absent
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s

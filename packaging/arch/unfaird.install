@@ -1,0 +1,39 @@
+post_install() {
+  cat <<'EOF'
+==> unfairD installed.
+    System user/group 'unfaird' and /run/unfaird are provisioned automatically
+    via systemd-sysusers and systemd-tmpfiles.
+
+    Next steps:
+      1. Allow your user to run `unfaird status/inspect/reload` without sudo:
+           sudo usermod -aG unfaird "$USER"
+         (re-login for group membership to take effect)
+      2. Enable and start the daemon (automatically syncs /etc/ananicy.d/ overrides
+         if ananicy-cpp is installed):
+           sudo systemctl enable --now unfaird.service
+      3. Disable any conflicting custom prioritization timers/scripts and do not
+         wrap unfairD-managed games with gamemoderun/gamemodeauto.
+EOF
+}
+
+post_upgrade() {
+  if [ -d /etc/ananicy.d ] && [ -x /usr/bin/unfaird ]; then
+    /usr/bin/unfaird ananicy sync --config /etc/unfaird/config.hjson --quiet-if-absent || true
+  fi
+  if systemctl is-active --quiet unfaird.service 2>/dev/null; then
+    echo "==> unfaird.service is running. Restart it to load the new binary:"
+    echo "    sudo systemctl restart unfaird.service"
+  fi
+}
+
+pre_remove() {
+  if systemctl is-active --quiet unfaird.service 2>/dev/null; then
+    systemctl stop unfaird.service || true
+  fi
+  if systemctl is-enabled --quiet unfaird.service 2>/dev/null; then
+    systemctl disable unfaird.service || true
+  fi
+  if [ -x /usr/bin/unfaird ]; then
+    /usr/bin/unfaird ananicy clean --config /etc/unfaird/config.hjson --quiet-if-absent || true
+  fi
+}
