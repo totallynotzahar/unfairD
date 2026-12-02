@@ -1,22 +1,261 @@
 # unfairD
 
-**unfairD** is a lightweight, hardware-agnostic, event-driven Linux CPU priority and core-affinity daemon written in pure Go (`CGO_ENABLED=0`) with safe Real-Time (`SCHED_FIFO` / `SCHED_RR`) support and seamless **Live Hot-Swap** (`balanced ↔ performance`).
+**unfairD** is a lightweight, hardware-agnostic, event-driven Linux CPU priority and core-affinity daemon written in pure Go (`CGO_ENABLED=0`) with safe Real-Time (`SCHED_FIFO` / `SCHED_RR`) support, seamless **Live Hot-Swap** (`performance ↔ balanced ↔ power-saver`), and automatic `ananicy-cpp` conflict avoidance.
 
-## Key Principles
+---
 
-* **Hardware-Agnostic Topology:** Discovers P-cores, E-cores, SMT pairs, and L3 domains dynamically from `/sys` (`intel_pmu` → `cpu_capacity` → `smt_asymmetry` / `max_freq` → `homogeneous`) using semantic roles (`all`, `p_cores_all`, `p_cores_phys`, `e_cores`). No hardcoded CPU IDs or vendor/laptop-specific hooks.
-* **Consumer > Producer (Compositor State Machine):** Before any workload enters RT, `unfaird` synchronously boosts the active desktop compositor stack (`kwin_wayland` native `SCHED_RR` threads + `Xwayland`, or `Xorg` + `kwin_x11`) strictly above `max(RT)` (clamped below IRQ `FIFO 50`). When RT workloads exit or the daemon stops, all RT workloads revert to `SCHED_OTHER` + `affinity: all` **strictly before** compositor threads are restored from their pre-boost per-TID snapshots.
+## Quick Install
+
+Install with a single command (POSIX `sh` compatible):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/totallynotzahar/unfairD/main/install.sh | sh
+```
+
+What `install.sh` does automatically:
+- **On Arch Linux / CachyOS** (detected via `pacman` + `makepkg`): builds and installs `unfaird` as a **native `pacman` package** (`PKGBUILD`), runs Go tests during packaging, provisions system user/group `unfaird` and `/run/unfaird` via `systemd-sysusers`/`systemd-tmpfiles`, marks `/etc/unfaird/*` in `backup=()` so upgrades preserve your edits, adds your user to the `unfaird` group, enables/starts `unfaird.service` (which automatically generates `/etc/ananicy.d/99-unfaird-*.rules` if `ananicy-cpp` is present), and prints live `unfaird status`.
+- **On other systemd Linux distros**: compiles a static `CGO_ENABLED=0` binary (requires `go`), installs the binary, systemd unit, and default HJSON configs (without overwriting existing edits), provisions user/group `unfaird`, and enables `unfaird.service`.
+
+### Installer Options & Local Install
+
+```sh
+# Pass options through curl | sh:
+curl -fsSL https://raw.githubusercontent.com/totallynotzahar/unfairD/main/install.sh | sh -s -- --no-enable
+
+# Install from a local git clone (also works if the repo is private):
+git clone https://github.com/totallynotzahar/unfairD.git
+cd unfairD
+./install.sh
+
+# Arch helpers via Makefile:
+make arch-install   # Build pacman package, install, add $USER to group, enable service
+make arch-pkg       # Build .pkg.tar.zst into ./dist/arch/ without installing
+```
+
+Supported flags for `install.sh`:
+- `--ref <branch|tag>` — Git ref to fetch when run remotely (default: `main`)
+- `--method <auto|arch|systemd>` — override auto-detection
+- `--pkg-only` — Arch only: build `.pkg.tar.*` into `./dist/arch/` without installing
+- `--no-enable` — install package/files without modifying groups or starting `unfaird.service`
+
+### Uninstall
+
+**Arch Linux / CachyOS:**
+
+```bash
+# Stops & disables unfaird.service, cleans /etc/ananicy.d/99-unfaird-*.rules, and removes the package
+sudo pacman -Rns unfaird
+```
+
+> Use `sudo pacman -R unfaird` instead of `-Rns` if you want `pacman` to keep modified `/etc/unfaird/*.hjson` files as `.pacsave`.
+
+---
+
+## Everyday Usage (CLI)
+
+Once your user is in the `unfaird` group (takes effect after re-login/reboot), IPC commands work **without `sudo`**. Until re-login, prefix them with `sudo`.
+
+### Live Daemon Control
+
+```bash
+# Show live power profile, compositor boost state, active tags, and managed processes
+unfaird status
+
+# Inspect how a specific PID is classified, resolved, and scheduled (with decision trace)
+unfaird inspect --pid 1234
+
+# Reload HJSON configs + sync /etc/ananicy.d/ overrides (recommended after editing profiles)
+sudo systemctl reload unfaird
+
+# Instant IPC config reload without sudo (when process names / ananicy rules did not change)
+unfaird reload
+
+# Apply or clear a temporary manual override for a profile or PID
+unfaird override --target osu --scheduler OTHER --nice -10 --affinity all
+unfaird override --target osu --clear
+```
+
+### Standalone Read-Only Diagnostics (No Daemon Required)
+
+```bash
+# Inspect dynamically discovered CPU topology and semantic core masks
+unfaird topology
+
+# Preview matched processes, resolved policies, and traces without modifying any PID
+unfaird dry-run --config /etc/unfaird/config.hjson
+unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance
+
+# Preview automatic ananicy-cpp override files without writing to /etc/ananicy.d
+unfaird ananicy preview --config /etc/unfaird/config.hjson
+
+# Print version
+unfaird version
+```
+
+All inspection and status commands accept `--json` for scripting.
+
+---
+
+## Configuration Guide (HJSON)
+
+Configuration lives in `/etc/unfaird/` and uses **HJSON** (human-friendly JSON with `#` comments, optional commas, and trailing commas):
+
+- **Global config:** [`/etc/unfaird/config.hjson`](configs/config.hjson) — socket path, `rt_time_limit`, `ananicy`, `compositor` ladder, `protected_threads`, and `global_caps`.
+- **Modular app profiles:** [`/etc/unfaird/profiles.d/*.hjson`](configs/profiles.d/) — one file per application or workload group. Any `*.hjson` file dropped into this directory is loaded automatically.
+
+### How Policy Resolution Works
+
+For every matched process, `unfairD` evaluates a deterministic 3-layer pipeline:
+
+1. **`base`** — default policy of the matched profile (e.g. `OTHER -20` on `all`).
+2. **`overrides`** — context rules inside the profile (`when`), ordered by specificity. An override can set a stronger `policy`, enforce a `cap`, or set `force_affinity`.
+3. **`global_caps`** — system-wide safety ceilings from `config.hjson` (e.g. disabling RT and core pinning outside `performance`, or capping nice to `-5` in `power-saver`).
+
+> **Invariants:** A `cap` never elevates a weaker policy; when multiple caps match, the strictest cap wins. All fields inside `match` and `when` evaluate with logical **AND**.
+
+### Editing Configs & Adding Your Own Profile
+
+1. **Create or edit a profile** in `/etc/unfaird/profiles.d/`, for example `/etc/unfaird/profiles.d/mygame.hjson`:
+
+```hjson
+{
+  name: "mygame"
+  enabled: true
+  priority_order: 90          # Higher number wins if multiple profiles match the same PID
+  tags: ["game"]              # Tags can trigger overrides in other profiles (e.g. capping VPN)
+  worker_mode: "rolling"      # "rolling" tracks new threads; "oneshot" applies once on match
+  debounce_ms: 100            # Coalesce bursts of thread creation (FORK events)
+  resync_ms: 1000             # Safety-net delta-check interval for rolling workers
+
+  # Optional: wait before entering RT on a fresh EXEC so PipeWire/BASS can initialize
+  # native RT audio threads cleanly before SCHED_RESET_ON_FORK is applied.
+  rt_delay_ms: 5000
+
+  # Optional: extra process names to neutralize in /etc/ananicy.d/ (in addition to comm_regex)
+  # ananicy_names: ["mygame.exe"]
+  # ananicy_sync: true        # Set false to skip generating an ananicy-cpp override
+
+  # All specified fields inside `match` must match (logical AND)
+  match: {
+    comm_regex: "^mygame$"
+    # exe_regex: "/mygame$"
+    # cmdline_regex: "--fullscreen"
+    exclude_cmdline_regex: "(updater|crashpad|unfaird)"
+  }
+
+  # Default policy (used in balanced mode and during rt_delay_ms warm-up)
+  base: {
+    scheduler: "OTHER"        # OTHER, FIFO, RR, BATCH, IDLE
+    nice: -20                 # -20..19 (used for OTHER / BATCH)
+    affinity: "all"           # all, p_cores_all, p_cores_phys, e_cores
+  }
+
+  # Optional context overrides
+  overrides: [
+    {
+      when: {
+        power_profile: ["performance"]
+        # Optional extra conditions (logical AND):
+        # active_tags_any: ["streaming"]
+        # active_tags_all: ["game", "streaming"]
+        # active_tags_none: ["battery_save"]
+        # compositor: ["wayland", "x11"]
+      }
+      policy: {
+        scheduler: "FIFO"
+        priority: 1           # 1..99 (keep below protected_threads FIFO min_priority 50)
+        affinity: "p_cores_phys"
+        compositor_boost: true
+      }
+      reason: "promote mygame to RT FIFO 1 on physical P-cores in performance profile"
+    }
+  ]
+}
+```
+
+2. **Test your changes safely (read-only)** before applying:
+
+```bash
+unfaird dry-run --config /etc/unfaird/config.hjson
+unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance
+unfaird ananicy preview --config /etc/unfaird/config.hjson
+```
+
+3. **Apply live without restarting the service:**
+
+```bash
+# Syncs /etc/ananicy.d/99-unfaird-*.rules AND reloads the daemon (SIGHUP)
+sudo systemctl reload unfaird
+```
+
+> If you only tweaked numeric parameters (e.g. `nice`, `affinity`, `rt_delay_ms`) and did not add/remove profiles or change matched process names, `unfaird reload` applies changes immediately over IPC without `sudo`.
+
+### Semantic Affinity Roles
+
+`unfairD` never hardcodes CPU numbers. Instead, it discovers your CPU topology from `/sys` (`intel_pmu` → `cpu_capacity` → `smt_asymmetry` / `max_freq` → `homogeneous`) and maps these roles automatically:
+
+| Role | Meaning |
+| --- | --- |
+| `all` | All online logical CPUs |
+| `p_cores_all` | All logical CPUs on performance cores (including SMT siblings) |
+| `p_cores_phys` | One physical thread per performance core (avoids SMT contention for latency-critical RT) |
+| `e_cores` | Efficiency cores on hybrid CPUs (falls back to `all` on homogeneous CPUs) |
+
+Run `unfaird topology` to see the exact CPU masks resolved on your machine.
+
+### Built-in Profiles
+
+| Profile | Match | Base (`balanced`) | `performance` / Context Override |
+| --- | --- | --- | --- |
+| [`osu.hjson`](configs/profiles.d/osu.hjson) | `^osu!$` | `OTHER -20`, `all` | `rt_delay_ms: 5000` warm-up, then `FIFO 1`, `p_cores_phys`, `compositor_boost: true` |
+| [`sunshine.hjson`](configs/profiles.d/sunshine.hjson) | `^sunshine$` | `OTHER -20`, `all` | `FIFO 2`, `all`, `compositor_boost: true` (sits above `osu!`, below compositor) |
+| [`minecraft.hjson`](configs/profiles.d/minecraft.hjson) | `^java$` + Minecraft cmdline | `OTHER -15`, `all` | No RT, no core pinning |
+| [`moonlight.hjson`](configs/profiles.d/moonlight.hjson) | `^moonlight(-qt)?$` | `OTHER -15`, `all` | No RT, no core pinning |
+| [`vpn.hjson`](configs/profiles.d/vpn.hjson) | `^(sing-box\|xray)$` (`oneshot`) | `OTHER -15`, `all` | Capped to `OTHER -10` while `game` or `streaming` tags are active |
+
+---
+
+## Automatic `ananicy-cpp` Conflict Avoidance
+
+If `ananicy-cpp` is installed on your system, `unfairD` prevents priority fights **automatically**:
+
+- `unfaird.service` runs `unfaird ananicy sync --config /etc/unfaird/config.hjson --quiet-if-absent` on both `start` (`ExecStartPre=+-`) and `reload` (`ExecReload=+-`). Using systemd's `+` prefix elevates only that brief sync step while keeping the long-running `unfaird daemon` strictly confined under `User=unfaird` and `ProtectSystem=strict`.
+- For every enabled profile (extracting literal process names from `match.comm_regex` plus any extra `ananicy_names`) and managed compositor, `unfairD` writes an atomic no-op override file `/etc/ananicy.d/99-unfaird-<id>.rules` containing `{ "name": "<proc>" }` and a `# unfaird-managed: true` header.
+- `ananicy-cpp --reload` is triggered **only when files actually change**.
+- Hand-written user rules in `/etc/ananicy.d/` (without `# unfaird-managed: true`) are **never modified or deleted**.
+- Removing the Arch package (`pacman -Rns unfaird`) or running `sudo unfaird ananicy clean` automatically removes all managed `99-unfaird-*.rules` files and reloads `ananicy-cpp`.
+- If `ananicy-cpp` is not installed, sync silently no-ops.
+
+Manual commands:
+
+```bash
+unfaird ananicy preview --config /etc/unfaird/config.hjson
+sudo unfaird ananicy sync --config /etc/unfaird/config.hjson
+sudo unfaird ananicy clean
+```
+
+---
+
+## Key Principles & Safety Guarantees
+
+* **Hardware-Agnostic Topology:** Dynamic `/sys` discovery with semantic roles — zero hardcoded CPU IDs or vendor/laptop-specific power/thermal hooks.
+* **Consumer > Producer (Compositor State Machine):** Before any workload enters RT (`SCHED_FIFO` or `SCHED_RR`), `unfaird` synchronously boosts all native `SCHED_RR` threads of the active compositor (`kwin_wayland` + `Xwayland`, or `Xorg` + `kwin_x11`) strictly above `max(RT)` (clamped below IRQ `FIFO 50`). When RT workloads exit or the daemon stops (`SIGINT`/`SIGTERM`), all RT workloads revert to `SCHED_OTHER` + `affinity: all` **strictly before** compositor threads are restored from their exact pre-boost per-TID snapshots.
 * **Safe Real-Time Guarantees:**
   * Always sets `SCHED_RESET_ON_FORK` when applying `SCHED_FIFO` / `SCHED_RR`.
-  * **Cold-start RT warm-up (`rt_delay_ms`):** On a fresh `EXEC` of an RT-eligible profile (e.g. `osu.hjson` uses `rt_delay_ms: 5000`), `unfaird` holds the process in its non-RT `base` policy (`OTHER -20`, `affinity: all`, `compositor_boost: false`) **without** `SCHED_RESET_ON_FORK` so PipeWire/BASS can claim native `FIFO 83` / `RR 2` audio threads without hitting Linux kernel `EPERM` and falling back to `rtkit` (`RR 20`). Already-running processes older than `rt_delay_ms` (measured via `/proc/<pid>/stat` + `/proc/uptime`) skip the delay immediately on daemon restart or reload.
-  * Automatic `RLIMIT_RTTIME` guard (`prlimit64` with `CAP_SYS_RESOURCE`, default `rt_time_limit: "10s"`, supports `0`/`"infinity"`): raises the per-process RT timeout strictly **before** RT promotion so `rtkit-daemon`/PipeWire's 200ms limit does not trigger kernel `SIGKILL` (exit 137), re-checks on rolling resyncs if `rtkit` lowers it again, and restores the original snapshot strictly **after** all threads return to `SCHED_OTHER`.
-  * Strict per-TID syscalls (`sched_setscheduler`, `setpriority`, `sched_setaffinity`) with Strict Delta-Check.
-  * Strict RT revert sequence per TID: `sched_setscheduler(tid, SCHED_OTHER, 0)` (clearing `SCHED_RESET_ON_FORK`) → `setpriority(PRIO_PROCESS, tid, nice)` → `sched_setaffinity`.
-  * Worker `protected_threads` supports both lower-bound `min_priority` and exact `priority` (defaults: `SCHED_BATCH`, `FIFO >= 50`, `RR >= 2`) so native audio/engine threads (`PipeWire FF 83/88`, `Audio RR 2`, `rtkit RR 20`) are never demoted to a worker's RT priority (`FF 1/2`), while never interfering with the compositor state machine.
-  * Hardcoded self-exclusion prevents `unfaird` from ever altering its own PID/threads.
-* **Event-Driven Engine:** Subscribes to Linux Netlink `CN_IDX_PROC` (`EXEC`/`FORK`/`EXIT` with `ENOBUFS` full `/proc` resync) and `power-profiles-daemon` over D-Bus (`org.freedesktop.UPower.PowerProfiles` with `net.hadess.PowerProfiles` fallback).
+  * **Cold-start RT warm-up (`rt_delay_ms`):** Holds newly launched RT profiles in non-RT `base` (without `SCHED_RESET_ON_FORK`) during initialization so PipeWire/BASS can claim native `FIFO 83` / `RR 2` audio threads without hitting kernel `EPERM` and falling back to `rtkit` (`RR 20`). Processes already older than `rt_delay_ms` enter RT immediately on daemon restart/reload.
+  * **Automatic `RLIMIT_RTTIME` guard (`prlimit64` + `CAP_SYS_RESOURCE`):** Raises `RLIMIT_RTTIME` (default `"10s"`, supports `0`/`"infinity"`) strictly **before** RT promotion so `rtkit`/PipeWire's 200ms limit never causes kernel `SIGKILL` (exit 137), delta-checks if `rtkit` lowers it again, and restores the original snapshot strictly **after** all threads return to `SCHED_OTHER`.
+  * **Strict per-TID syscalls & revert order:** `sched_setscheduler(tid, SCHED_OTHER, 0)` (clearing `SCHED_RESET_ON_FORK`) → `setpriority(PRIO_PROCESS, tid, nice)` → `sched_setaffinity`.
+  * **Native thread protection (`protected_threads`):** Defaults (`SCHED_BATCH`, `FIFO >= 50`, `RR >= 2`) protect PipeWire (`FF 83/88`), native audio (`RR 2`), and `rtkit` (`RR 20`) threads from worker demotion without affecting `compositor/manager`.
+  * **Hardcoded self-exclusion:** `unfaird` never touches its own PID/threads.
+* **Event-Driven Engine:** Linux Netlink `CN_IDX_PROC` (`EXEC`/`FORK`/`EXIT` with full `/proc` resync on startup, reload, and `ENOBUFS`) + `power-profiles-daemon` over D-Bus (`org.freedesktop.UPower.PowerProfiles` with `net.hadess.PowerProfiles` fallback).
 
-## Build & Verification
+> **Notes on compatibility & best practices:**
+> * **`gamemoded` / `gamemodeauto`:** Do not wrap `unfaird`-managed games with `gamemoderun` or `gamemodeauto` — `gamemoded` independently pins CPU cores (`pin_cores`) and conflicts with `unfaird` affinity and Live Hot-Swap.
+> * **XWayland clients & Real-Time:** Granting `SCHED_FIFO`/`SCHED_RR` is recommended only for native graphical clients (Wayland client in a Wayland session, or X11 client in an X11 session). For games running via XWayland inside a Wayland session, prefer `SCHED_OTHER nice -20` to avoid XWayland synchronization stalls.
+
+---
+
+## Build & Verification (For Contributors)
 
 ```bash
 # Run go vet, race detector tests, pure-Go (CGO_ENABLED=0) tests, and static build
@@ -24,101 +263,7 @@ make verify
 
 # Run read-only smoke checks against live /sys and /proc (no OS mutations)
 make smoke
-```
 
-## CLI Usage
-
-### Standalone Commands (no running daemon required)
-
-```bash
-# Inspect discovered CPU topology and semantic core masks
-./bin/unfaird topology
-
-# Preview matched processes, resolved policies, and decision traces without touching any PID
-./bin/unfaird dry-run --config ./configs/config.hjson
-./bin/unfaird dry-run --config ./configs/config.hjson --power-profile performance
-
-# Preview automatic ananicy-cpp override files without modifying /etc/ananicy.d
-./bin/unfaird ananicy preview --config ./configs/config.hjson
-
-# Sync / clean managed /etc/ananicy.d/99-unfaird-*.rules overrides (run automatically by unfaird.service)
-sudo unfaird ananicy sync --config /etc/unfaird/config.hjson
-sudo unfaird ananicy clean
-
-# Print version
-./bin/unfaird version
-```
-
-### Daemon & IPC Control Commands
-
-```bash
-# Run daemon (typically managed by systemd)
-unfaird daemon --config /etc/unfaird/config.hjson
-
-# Query live status, compositor boost state, active tags, and managed workers
-unfaird status
-
-# Inspect a specific PID (match status, resolved contract, and reason trace)
-unfaird inspect --pid 1234
-
-# Reload HJSON configuration live (or send SIGHUP / systemctl reload unfaird)
-unfaird reload
-
-# Apply or clear a temporary manual override
-unfaird override --target osu --scheduler OTHER --nice -10 --affinity all
-unfaird override --target osu --clear
-```
-
-All inspection/status commands support `--json` for scripting.
-
-## Configuration (HJSON)
-
-* Global settings, compositor ladder, `protected_threads`, and `global_caps`: [configs/config.hjson](configs/config.hjson)
-* Modular per-application profiles: [configs/profiles.d/](configs/profiles.d/)
-  * `osu.hjson` — `OTHER -20` + `all` base; `rt_delay_ms: 5000` warm-up on fresh `EXEC`, then `FIFO 1` + `p_cores_phys` + `compositor_boost` in `performance`
-  * `sunshine.hjson` — `OTHER -20` + `all` base; `FIFO 2` + `all` + `compositor_boost` in `performance`
-  * `minecraft.hjson` — `OTHER -15` + `all` (no RT, no pinning)
-  * `vpn.hjson` — `oneshot`, `OTHER -15` + `all`, capped to `OTHER -10` while `game` or `streaming` tags are active
-  * `moonlight.hjson` — `OTHER -15` + `all`
-
-Policy resolution follows a deterministic 3-layer pipeline: `Base → Context Overrides (ordered by specificity) → Global Caps` (caps never elevate weaker policies; the strictest cap wins). Fields inside `match` evaluate with logical **AND**.
-
-## Installation
-
-### Arch Linux / CachyOS (Recommended — Native `pacman` Package)
-
-Build and install `unfaird` as a standard `pacman` package (automatically provisions user/group `unfaird`, protects `/etc/unfaird/*` via `backup=()`, enables `unfaird.service`, syncs `/etc/ananicy.d/99-unfaird-*.rules` if `ananicy-cpp` is installed, and removes cleanly via `sudo pacman -Rns unfaird`):
-
-```bash
-# One-command build, pacman install, group setup, and systemd enable
-make arch-install
-
-# Or build the .pkg.tar.zst package into ./dist/arch/ without installing
+# Build Arch package without installing
 make arch-pkg
 ```
-
-### Manual Systemd Installation (Other Distros)
-
-```bash
-sudo install -Dm755 ./bin/unfaird /usr/bin/unfaird
-sudo install -Dm644 ./packaging/systemd/unfaird.sysusers /usr/lib/sysusers.d/unfaird.conf
-sudo install -Dm644 ./packaging/systemd/unfaird.tmpfiles /usr/lib/tmpfiles.d/unfaird.conf
-sudo install -Dm644 ./packaging/systemd/unfaird.service /etc/systemd/system/unfaird.service
-
-sudo systemd-sysusers
-sudo systemd-tmpfiles --create
-
-sudo install -Dm644 ./configs/config.hjson /etc/unfaird/config.hjson
-sudo install -Dm644 ./configs/profiles.d/*.hjson -t /etc/unfaird/profiles.d/
-
-# Allow your user to run `unfaird status/inspect/reload/override` without sudo
-sudo usermod -aG unfaird "$USER"
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now unfaird.service
-```
-
-> **Notes on conflicting tools:**
-> * **`ananicy-cpp`:** Handled **automatically** — `unfaird.service` runs `unfaird ananicy sync` on start and reload (`ExecStartPre=+-` / `ExecReload=+-`, keeping the daemon itself strictly confined under `ProtectSystem=strict`) to generate `/etc/ananicy.d/99-unfaird-<id>.rules` no-op overrides for all enabled profiles and managed compositors, and reloads `ananicy-cpp` only when files change. Hand-written files lacking `# unfaird-managed: true` are never touched.
-> * **`gamemoded` / `gamemodeauto`:** Do not wrap `unfaird`-managed games (such as `osu!`) with `gamemoderun` / `gamemodeauto`, as `gamemoded` independently pins CPU affinity and alters priorities/governors.
-> * **`rtkit-daemon` / `RLIMIT_RTTIME`:** Modern audio-using processes (PipeWire/PulseAudio) set `RLIMIT_RTTIME=200ms` via `rtkit`. `unfaird` handles this automatically via `rt_time_limit` (default `"10s"`, requires `CAP_SYS_RESOURCE`, included in `unfaird.service`).

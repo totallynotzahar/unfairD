@@ -88,11 +88,11 @@ fi
 
 echo "==> Waiting for /run/unfaird/control.sock..."
 for _ in $(seq 1 30); do
-  if [ -S /run/unfaird/control.sock ]; then
+  if [ -S /run/unfaird/control.sock ] && systemctl is-active --quiet unfaird.service; then
     break
   fi
   sleep 0.1
 done
 
 echo "==> Live unfairD status:"
-sudo unfaird status
+sudo unfaird status || { sleep 0.3; sudo unfaird status; }
