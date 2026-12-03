@@ -1,8 +1,14 @@
 package sensors
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
@@ -181,5 +187,349 @@ func TestCompositorSensor_Detect(t *testing.T) {
 	})
 	if got := cs.CurrentStack(); got != compositor.StackWayland {
 		t.Fatalf("CurrentStack = %q, want wayland", got)
+	}
+}
+
+func TestParseNameOwnerChanged(t *testing.T) {
+	sig := &dbus.Signal{
+		Name: "org.freedesktop.DBus.NameOwnerChanged",
+		Body: []any{"org.freedesktop.UPower.PowerProfiles", "", ":1.42"},
+	}
+	name, oldOwner, newOwner, ok := ParseNameOwnerChanged(sig)
+	if !ok || name != "org.freedesktop.UPower.PowerProfiles" || oldOwner != "" || newOwner != ":1.42" {
+		t.Fatalf("ParseNameOwnerChanged = (%q, %q, %q, %v), want (UPower, \"\", :1.42, true)", name, oldOwner, newOwner, ok)
+	}
+
+	// Wrong signal name must be ignored.
+	wrong := &dbus.Signal{
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{"org.freedesktop.UPower.PowerProfiles", "", ":1.42"},
+	}
+	if _, _, _, ok := ParseNameOwnerChanged(wrong); ok {
+		t.Fatalf("expected non-NameOwnerChanged signal to be ignored")
+	}
+}
+
+type fakePowerDBusConn struct {
+	mu          sync.Mutex
+	owners      map[string]bool
+	profiles    map[string]string
+	matchCount  int
+	closed      bool
+	sigCh       chan<- *dbus.Signal
+	subscribed  chan struct{}
+	subOnce     sync.Once
+	getAttempts int
+}
+
+func newFakePowerDBusConn() *fakePowerDBusConn {
+	return &fakePowerDBusConn{
+		owners:     make(map[string]bool),
+		profiles:   make(map[string]string),
+		subscribed: make(chan struct{}),
+	}
+}
+
+func (f *fakePowerDBusConn) SetService(service string, owned bool, profile string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.owners[service] = owned
+	if owned {
+		f.profiles[service] = profile
+	} else {
+		delete(f.profiles, service)
+	}
+}
+
+func (f *fakePowerDBusConn) NameHasOwner(service string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return false, errors.New("connection closed")
+	}
+	return f.owners[service], nil
+}
+
+func (f *fakePowerDBusConn) GetActiveProfile(target powerDBusTarget) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getAttempts++
+	if f.closed {
+		return "", errors.New("connection closed")
+	}
+	prof, ok := f.profiles[target.Service]
+	if !ok {
+		return "", errors.New("service unavailable")
+	}
+	return prof, nil
+}
+
+func (f *fakePowerDBusConn) AddMatchSignal(options ...dbus.MatchOption) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return errors.New("connection closed")
+	}
+	f.matchCount++
+	return nil
+}
+
+func (f *fakePowerDBusConn) Signal(ch chan<- *dbus.Signal) {
+	f.mu.Lock()
+	f.sigCh = ch
+	f.mu.Unlock()
+	f.subOnce.Do(func() { close(f.subscribed) })
+}
+
+func (f *fakePowerDBusConn) RemoveSignal(ch chan<- *dbus.Signal) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sigCh == ch {
+		f.sigCh = nil
+	}
+}
+
+func (f *fakePowerDBusConn) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func (f *fakePowerDBusConn) Emit(sig *dbus.Signal) {
+	f.mu.Lock()
+	ch := f.sigCh
+	f.mu.Unlock()
+	if ch != nil {
+		ch <- sig
+	}
+}
+
+func (f *fakePowerDBusConn) SimulateBusDisconnect() {
+	f.mu.Lock()
+	ch := f.sigCh
+	f.sigCh = nil
+	f.closed = true
+	f.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func waitProfile(t *testing.T, ch <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != want {
+			t.Fatalf("received profile %q, want %q", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for profile %q", want)
+	}
+}
+
+func TestDBusPowerSensor_LateAppearanceAndSwitch(t *testing.T) {
+	fake := newFakePowerDBusConn()
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// At boot, power-profiles-daemon is not yet on the bus (no NameHasOwner).
+	s := newDBusPowerSensorWithDial(quiet, func() (powerDBusConn, error) {
+		return fake, nil
+	}, []time.Duration{5 * time.Millisecond})
+
+	if got := s.CurrentProfile(); got != PowerProfileUnknown {
+		t.Fatalf("initial CurrentProfile = %q, want %q", got, PowerProfileUnknown)
+	}
+	// Ensure NameHasOwner gate prevented premature GetActiveProfile (no D-Bus auto-activation).
+	fake.mu.Lock()
+	attempts := fake.getAttempts
+	fake.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("GetActiveProfile called %d times while NameHasOwner=false, want 0", attempts)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan string, 16)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+
+	<-fake.subscribed
+
+	// power-profiles-daemon starts 13s later in graphical.target and acquires both bus names.
+	fake.SetService("org.freedesktop.UPower.PowerProfiles", true, "performance")
+	fake.SetService("net.hadess.PowerProfiles", true, "performance")
+	fake.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.NameOwnerChanged",
+		Body: []any{"org.freedesktop.UPower.PowerProfiles", "", ":1.42"},
+	})
+	fake.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.NameOwnerChanged",
+		Body: []any{"net.hadess.PowerProfiles", "", ":1.42"},
+	})
+
+	waitProfile(t, out, "performance")
+	if got := s.CurrentProfile(); got != "performance" {
+		t.Fatalf("CurrentProfile after appearance = %q, want performance", got)
+	}
+
+	// User switches profile to balanced -> both UPower and legacy net.hadess emit PropertiesChanged.
+	fake.SetService("org.freedesktop.UPower.PowerProfiles", true, "balanced")
+	fake.SetService("net.hadess.PowerProfiles", true, "balanced")
+	fake.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{
+			"org.freedesktop.UPower.PowerProfiles",
+			map[string]dbus.Variant{"ActiveProfile": dbus.MakeVariant("balanced")},
+			[]string{},
+		},
+	})
+	fake.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{
+			"net.hadess.PowerProfiles",
+			map[string]dbus.Variant{"ActiveProfile": dbus.MakeVariant("balanced")},
+			[]string{},
+		},
+	})
+
+	waitProfile(t, out, "balanced")
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("unexpected duplicate profile events remaining: %d", len(out))
+	}
+}
+
+func TestDBusPowerSensor_DisappearAndRestart(t *testing.T) {
+	fake := newFakePowerDBusConn()
+	fake.SetService("org.freedesktop.UPower.PowerProfiles", true, "performance")
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	s := newDBusPowerSensorWithDial(quiet, func() (powerDBusConn, error) {
+		return fake, nil
+	}, []time.Duration{5 * time.Millisecond})
+	if got := s.CurrentProfile(); got != "performance" {
+		t.Fatalf("initial CurrentProfile = %q, want performance", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan string, 16)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+
+	<-fake.subscribed
+
+	// power-profiles-daemon stops.
+	fake.SetService("org.freedesktop.UPower.PowerProfiles", false, "")
+	fake.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.NameOwnerChanged",
+		Body: []any{"org.freedesktop.UPower.PowerProfiles", ":1.42", ""},
+	})
+	waitProfile(t, out, PowerProfileUnknown)
+
+	// power-profiles-daemon restarts with power-saver.
+	fake.SetService("org.freedesktop.UPower.PowerProfiles", true, "power-saver")
+	fake.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.NameOwnerChanged",
+		Body: []any{"org.freedesktop.UPower.PowerProfiles", "", ":1.99"},
+	})
+	waitProfile(t, out, "power-saver")
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+func TestDBusPowerSensor_StartupRaceClosedAfterSubscribe(t *testing.T) {
+	fake := newFakePowerDBusConn()
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	s := newDBusPowerSensorWithDial(quiet, func() (powerDBusConn, error) {
+		return fake, nil
+	}, []time.Duration{5 * time.Millisecond})
+	if got := s.CurrentProfile(); got != PowerProfileUnknown {
+		t.Fatalf("initial CurrentProfile = %q, want unknown", got)
+	}
+
+	// Service appears before Run subscribes (no NameOwnerChanged will be delivered for it).
+	fake.SetService("org.freedesktop.UPower.PowerProfiles", true, "balanced")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan string, 16)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+
+	waitProfile(t, out, "balanced")
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+func TestDBusPowerSensor_ReconnectOnBusDisconnect(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	conn1 := newFakePowerDBusConn()
+	conn1.SetService("org.freedesktop.UPower.PowerProfiles", true, "performance")
+
+	conn2 := newFakePowerDBusConn()
+	conn2.SetService("org.freedesktop.UPower.PowerProfiles", true, "balanced")
+
+	var mu sync.Mutex
+	dialCount := 0
+	dialFn := func() (powerDBusConn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		dialCount++
+		switch dialCount {
+		case 1:
+			// Simulate system D-Bus unavailable at early boot.
+			return nil, errors.New("dbus not ready")
+		case 2:
+			return conn1, nil
+		default:
+			return conn2, nil
+		}
+	}
+
+	s := newDBusPowerSensorWithDial(quiet, dialFn, []time.Duration{5 * time.Millisecond})
+	if got := s.CurrentProfile(); got != PowerProfileUnknown {
+		t.Fatalf("initial CurrentProfile = %q, want unknown", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan string, 16)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, out) }()
+
+	// Run retries dial, connects to conn1, and immediately picks up performance.
+	waitProfile(t, out, "performance")
+
+	// Simulate dbus-broker restart closing conn1.
+	conn1.SimulateBusDisconnect()
+
+	// Run reconnects to conn2 and picks up balanced.
+	waitProfile(t, out, "balanced")
+
+	// Live signals continue working on conn2.
+	conn2.SetService("org.freedesktop.UPower.PowerProfiles", true, "power-saver")
+	conn2.Emit(&dbus.Signal{
+		Name: "org.freedesktop.DBus.Properties.PropertiesChanged",
+		Body: []any{
+			"org.freedesktop.UPower.PowerProfiles",
+			map[string]dbus.Variant{"ActiveProfile": dbus.MakeVariant("power-saver")},
+			[]string{},
+		},
+	})
+	waitProfile(t, out, "power-saver")
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error: %v", err)
 	}
 }

@@ -1,8 +1,12 @@
 [Unit]
 Description=unfairD — Context-Aware Event-Driven CPU Scheduler Daemon
 Documentation=https://github.com/totallynotzahar/unfairD
-After=dbus.service power-profiles-daemon.service
-Wants=dbus.service
+# Do NOT list power-profiles-daemon.service in After=: upstream power-profiles-daemon
+# orders itself After=multi-user.target display-manager.target (WantedBy=graphical.target),
+# which creates a systemd ordering cycle with unfaird (WantedBy=multi-user.target).
+# unfaird tracks power-profiles-daemon dynamically via D-Bus NameOwnerChanged instead.
+After=dbus.socket dbus.service
+Wants=dbus.socket dbus.service
 
 [Service]
 Type=simple

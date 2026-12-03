@@ -144,7 +144,9 @@ func runDryRun(args []string) error {
 	if activePower == "" {
 		if cfg.Sensors.PowerProfiles.IsEnabled() {
 			quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-			activePower = sensors.NewDBusPowerSensor(quiet).CurrentProfile()
+			ps := sensors.NewDBusPowerSensor(quiet)
+			activePower = ps.CurrentProfile()
+			_ = ps.Close()
 		} else {
 			activePower = "disabled"
 		}
@@ -419,6 +421,7 @@ func runDaemon(args []string) error {
 	comp := compositor.NewManager(cfg.Compositor, proc, enf)
 	netlinkSensor := sensors.NewNetlinkProcSensor()
 	powerSensor := sensors.NewDBusPowerSensor(logger)
+	defer func() { _ = powerSensor.Close() }()
 
 	disp, err := dispatcher.New(dispatcher.Options{
 		Config:      cfg,
