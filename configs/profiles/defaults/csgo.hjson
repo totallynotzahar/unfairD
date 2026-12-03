@@ -1,0 +1,127 @@
+# Recommended default profile for CS:GO (native Linux Source 1 — csgo_linux64)
+# Package-managed template — do not edit directly; override individual fields in ../user/csgo.hjson.
+#
+# Model 2A (Hybrid GL-only RT + OTHER -20 baseline under scx_lavd):
+#   - Empirical testing on heavy 128-tick servers showed that putting all ~25 unnamed Source 1
+#     threads (`csgo_linux64`) in FIFO 1 risks instability in legacy `libtier0_client.so`, while
+#     mixing FIFO and active OTHER threads inside the same narrow 4-core `p_cores_phys` mask causes
+#     severe RT preemption of `MatQueue` (462 NVOL/s).
+#   - Solution — clean hybrid priority ladder in `performance`:
+#       1. `kwin_wayland` (`RR 3`) > `Xwayland` (`RR 2`) — automatically boosted via compositor_boost
+#          so XWayland never sits at `nice 0` below the `nice -20` game.
+#       2. `gl_driver` (`csgo_lin:gdrv0`, ~14% CPU): `FIFO 1` on `p_cores_phys` — deterministic
+#          Mesa OpenGL GPU submit thread, triggers compositor_boost without starving the game.
+#       3. Game baseline (`* csgo_linux64`, `MatQueue`, job workers, 128-tick net, audio, asset I/O):
+#          `OTHER nice -20, affinity: all` — scx_lavd freely schedules hot threads across P-cores
+#          without getting trapped under FIFO on a narrow 4-core mask.
+#       4. `shaders` (`csgo_linux:sh0`) & `background` (`Video Decode Th`, `V8 WorkerThread`,
+#          `PulseHotplug`): `OTHER nice 0, affinity: all` — strictly below the game (-20 > 0).
+#       5. `protected_threads`: preserves native Mesa `BATCH` workers (`csgo_li:disk$0`,
+#          `csgo_l:traceq0`) and native high-priority RT audio untouched.
+{
+  name: "csgo"
+  description: "CS:GO (native Linux Source 1) — hybrid GL RT (gdrv0 FF 1) + OTHER -20 + XWayland boost"
+  priority_order: 100
+  tags: ["game", "rt_sensitive"]
+  worker_mode: "rolling"
+  debounce_ms: 100
+  resync_ms: 1000
+
+  # Warm-up window on fresh EXEC before promoting gl_driver to FIFO 1.
+  rt_delay_ms: 5000
+
+  match: {
+    comm_regex: "^csgo_linux64$"
+    exclude_cmdline_regex: "(crashpad|unfaird)"
+  }
+
+  # Game baseline: main loop, MatQueue, frame job workers, 128-tick net, audio, asset streaming.
+  # Kept on `affinity: all` under scx_lavd so it never collides with `gl_driver` inside a tight mask.
+  general: {
+    scheduler: "OTHER"
+    nice: -15
+    affinity: "all"
+  }
+
+  power_plans: {
+    power-saver: {
+      nice: -5
+    }
+    performance: {
+      nice: -20
+      affinity: "all"
+    }
+  }
+
+  # Evaluated top-to-bottom AFTER protected_threads.
+  thread_rules: [
+    {
+      name: "gl_driver"
+      label: "Mesa OpenGL GPU submit (FIFO 1 + compositor/XWayland boost)"
+      match: {
+        comm_regex: ":gdrv[0-9]+$"
+      }
+      general: {
+        scheduler: "OTHER"
+        nice: -20
+        affinity: "all"
+      }
+      power_plans: {
+        power-saver: {
+          nice: -5
+        }
+        performance: {
+          scheduler: "FIFO"
+          priority: 1
+          affinity: "p_cores_phys"
+          compositor_boost: true
+        }
+      }
+    }
+    {
+      name: "shaders"
+      label: "Mesa shader compilation (never RT, below game priority)"
+      match: {
+        comm_regex: ":(sh[0-9]+|shader)$"
+      }
+      general: {
+        scheduler: "OTHER"
+        nice: 0
+        affinity: "all"
+      }
+    }
+    {
+      name: "background"
+      label: "Background Panorama UI / video decode / audio hotplug"
+      match: {
+        comm_regex: "^(Video Decode Th|V8 WorkerThread|PulseHotplug)$"
+      }
+      general: {
+        scheduler: "OTHER"
+        nice: 0
+        affinity: "all"
+      }
+    }
+  ]
+
+  protected_threads: [
+    {
+      name: "rt_audio_fifo"
+      label: "PipeWire / JACK / high-prio RT audio"
+      match: { scheduler: "FIFO", min_priority: 50 }
+      action: "protect"
+    }
+    {
+      name: "rt_audio_rr"
+      label: "Native RR audio / rtkit threads"
+      match: { scheduler: "RR", min_priority: 2 }
+      action: "protect"
+    }
+    {
+      name: "batch_workers"
+      label: "Mesa shader disk cache / trace workers"
+      match: { scheduler: "BATCH" }
+      action: "protect"
+    }
+  ]
+}

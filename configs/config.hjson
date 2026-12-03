@@ -19,6 +19,7 @@
   # Use `unfaird profile list` and `unfaird profile show <name>` to inspect merged profiles and sources.
   enabled_profiles: [
     "osu"
+    "csgo"
     "sunshine"
     "minecraft"
     "moonlight"

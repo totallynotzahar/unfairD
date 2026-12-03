@@ -19,8 +19,8 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	if len(cfg.Warnings) != 0 {
 		t.Fatalf("expected 0 warnings on shipped sample config, got %+v", cfg.Warnings)
 	}
-	if len(cfg.Profiles) != 5 {
-		t.Fatalf("expected 5 sample profiles, got %d", len(cfg.Profiles))
+	if len(cfg.Profiles) != 6 {
+		t.Fatalf("expected 6 sample profiles, got %d", len(cfg.Profiles))
 	}
 	if got := cfg.RTTimeLimitUS(); got != config.DefaultRTTimeLimitUS {
 		t.Fatalf("sample config rt_time_limit = %d us, want %d us (10s)", got, config.DefaultRTTimeLimitUS)
@@ -42,6 +42,7 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	}
 
 	osu := findProf(config.ProcessIdentity{PID: 10, Comm: "osu!", Exe: "/opt/osu/osu!"})
+	csgo := findProf(config.ProcessIdentity{PID: 15, Comm: "csgo_linux64", Exe: "/home/user/.local/share/Steam/steamapps/common/csgo legacy/csgo_linux64"})
 	sunshine := findProf(config.ProcessIdentity{PID: 11, Comm: "sunshine", Exe: "/usr/bin/sunshine"})
 	mc := findProf(config.ProcessIdentity{PID: 12, Comm: "java", Cmdline: "java -Xmx4G net.minecraft.client.main.Main"})
 	vpn := findProf(config.ProcessIdentity{PID: 13, Comm: "sing-box", Exe: "/usr/bin/sing-box"})
@@ -111,6 +112,31 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		t.Fatalf("osu performance gc rule = %+v, want OTHER -15 all (no RT)", gcPol)
 	}
 
+	// csgo (Model 2A hybrid GL-only RT + OTHER -20 baseline under scx_lavd):
+	//   - baseline: OTHER -5 (power-saver), OTHER -15 all (balanced), OTHER -20 all (performance)
+	//   - thread_rules[gl_driver]: OTHER -5 (power-saver), OTHER -20 all (balanced), FIFO 1 p_cores_phys comp_boost=true (performance)
+	//   - thread_rules[shaders] & [background]: OTHER 0 all across all power plans
+	if len(csgo.ThreadRules) != 3 || csgo.ThreadRules[0].Name != "gl_driver" || csgo.ThreadRules[1].Name != "shaders" || csgo.ThreadRules[2].Name != "background" {
+		t.Fatalf("csgo thread_rules = %+v, want [gl_driver, shaders, background]", csgo.ThreadRules)
+	}
+	c = config.Resolve(cfg, csgo, balanced)
+	if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll || c.HasRT() {
+		t.Fatalf("csgo balanced = %+v", c)
+	}
+	c = config.Resolve(cfg, csgo, perf)
+	if c.Scheduler != config.SchedOther || c.Nice != -20 || c.Affinity != topology.RoleAll {
+		t.Fatalf("csgo performance baseline = %+v, want OTHER -20 all", c)
+	}
+	if !c.HasRT() || c.MaxRT() != 1 || c.MaxBoostedRT() != 1 || !c.HasPinnedAffinity() {
+		t.Fatalf("csgo performance contract RT metrics = %+v, want HasRT=true MaxRT=1 MaxBoostedRT=1 Pinned=true", c)
+	}
+	if c.ThreadRules[0].Policy.Scheduler != config.SchedFIFO || c.ThreadRules[0].Policy.Priority != 1 ||
+		c.ThreadRules[0].Policy.Affinity != topology.RolePCoresPhys ||
+		c.ThreadRules[1].Policy.Scheduler != config.SchedOther || c.ThreadRules[1].Policy.NiceValue() != 0 || c.ThreadRules[1].Policy.Affinity != topology.RoleAll ||
+		c.ThreadRules[2].Policy.Scheduler != config.SchedOther || c.ThreadRules[2].Policy.NiceValue() != 0 || c.ThreadRules[2].Policy.Affinity != topology.RoleAll {
+		t.Fatalf("csgo performance thread_rules = %+v", c.ThreadRules)
+	}
+
 	// sunshine: balanced -> OTHER -20 all; performance -> FIFO 3 all comp_boost=true (> osu! Input FIFO 2 & Gameplay FIFO 1)
 	c = config.Resolve(cfg, sunshine, balanced)
 	if c.Scheduler != config.SchedOther || c.Nice != -20 || c.Affinity != topology.RoleAll || c.CompositorBoost {
@@ -152,14 +178,17 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		t.Fatalf("moonlight = %+v", c)
 	}
 
-	// ananicy override plan covers compositor + all 5 enabled sample profiles.
+	// ananicy override plan covers compositor + all 6 enabled sample profiles.
 	planned := ananicy.Plan(cfg)
-	if len(planned) != 6 {
-		t.Fatalf("expected 6 planned ananicy override files (compositor + 5 profiles), got %d: %+v", len(planned), planned)
+	if len(planned) != 7 {
+		t.Fatalf("expected 7 planned ananicy override files (compositor + 6 profiles), got %d: %+v", len(planned), planned)
 	}
 	byFile := make(map[string]ananicy.RuleFile, len(planned))
 	for _, rf := range planned {
 		byFile[rf.Filename] = rf
+	}
+	if !slices.Equal(byFile["99-unfaird-csgo.rules"].Names, []string{"csgo_linux64"}) {
+		t.Fatalf("csgo ananicy names = %v, want [csgo_linux64]", byFile["99-unfaird-csgo.rules"].Names)
 	}
 	if !slices.Equal(byFile["99-unfaird-osu.rules"].Names, []string{"osu!", "osu!.exe"}) {
 		t.Fatalf("osu ananicy names = %v, want [osu! osu!.exe]", byFile["99-unfaird-osu.rules"].Names)

@@ -216,6 +216,7 @@ unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance -
 └── profiles/
     ├── defaults/             # Шаблони від пакунка (оновлюються при апгрейді — не редагувати напряму)
     │   ├── osu.hjson
+    │   ├── csgo.hjson
     │   ├── sunshine.hjson
     │   ├── minecraft.hjson
     │   ├── moonlight.hjson
@@ -333,7 +334,7 @@ unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance -
 - [x] Config v2 (`profiles/{defaults,user}`, наслідування `"default"`, graceful fallback, два незалежні RT-попередження)
 - [x] Попотокове розділення Моделі 2A (`thread_rules` + `protected_threads`, `main_thread`/`match_any`, `osu!` `input FF 2 > gameplay FF 1`) та CLI-монітор у стилі `btop` (`unfaird watch`, `inspect --threads`)
 - [ ] **Підтримка AMD Ryzen (multi-CCD / X3D V-Cache):** семантичні ролі під CCD / L3-домени
-- [ ] **Тестування й оптимізація NVIDIA Optimus + X11 / XWayland** (**MSI GF76**: Intel i5-11400H + RTX 3050 Mobile, запуск `osu!` у режимі X11 на NVIDIA всередині KDE Plasma Wayland на вбудованій Intel) + **per-process детекція XWayland** (відмова від зайвого бусту `Xwayland` для нативних Wayland-застосунків та безпечний режим для XWayland-клієнтів)
+- [ ] **Тестування й оптимізація NVIDIA Optimus + X11 / XWayland** (**MSI GF76**: Intel i5-11400H + RTX 3050 Mobile, запуск `osu!` у режимі X11 на NVIDIA всередині KDE Plasma Wayland на вбудованій Intel) + **прокачка бусту композитора й per-process детекція XWayland через `NETLINK_SOCK_DIAG`:** поле профілю `wayland: "auto" | "yes" | "no"` (відмова від бусту `Xwayland` для нативних Wayland-застосунків), виключення `Xwayland:sh0` із RT-бусту та перемикач бусту `kwin_wayland (RR 2) > Xwayland (RR 1)` навіть для `SCHED_OTHER` (`nice`) ігор, щоб `Xwayland` не сидів на `nice 0` нижче гри з `nice -20`
 - [ ] **Трекінг фокуса вікна, fullscreen і згорнутого стану** через легкий user-міст KWin → IPC-сокет + антидребезг `unfocus_delay_ms`
 - [ ] **Розумний гейт готовності до RT (`rt_ready_when`):** швидкий вхід у RT одразу після появи нативних аудіопотоків + страхувальний таймаут `rt_delay_max_ms`
 - [ ] **Драбинка `input > gameplay` по `nice` у `balanced` / `power-saver`** (`-20 > -18` у `balanced`, `-10 > -5` у `power-saver`)
