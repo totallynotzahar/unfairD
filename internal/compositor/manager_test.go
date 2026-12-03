@@ -141,10 +141,14 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 				{PID: 101, TID: 1013, Comm: "shader_c:sh0", Scheduler: config.SchedBatch, Nice: 19},
 			},
 			102: {
-				// Xwayland working OTHER thread (nice -12) -> MUST be boosted to RR and restored to OTHER -12.
+				// Xwayland main working OTHER thread (nice -12) -> MUST be boosted to RR and restored to OTHER -12.
 				{PID: 102, TID: 1020, Comm: "Xwayland", Scheduler: config.SchedOther, Nice: -12},
-				// Xwayland shader BATCH thread -> MUST NOT be touched.
-				{PID: 102, TID: 1021, Comm: "Xwayland:sh0", Scheduler: config.SchedBatch, Nice: 19},
+				// Xwayland GPU submit OTHER thread -> MUST be boosted to RR and restored to OTHER 0.
+				{PID: 102, TID: 1022, Comm: "Xwayland:gdrv0", Scheduler: config.SchedOther, Nice: 0},
+				// Xwayland shader compiler OTHER thread -> MUST NOT be touched!
+				{PID: 102, TID: 1023, Comm: "Xwayland:sh0", Scheduler: config.SchedOther, Nice: 0},
+				// Xwayland shader disk cache BATCH thread -> MUST NOT be touched.
+				{PID: 102, TID: 1021, Comm: "Xwaylan:disk$0", Scheduler: config.SchedBatch, Nice: 19},
 			},
 		},
 	}
@@ -159,13 +163,13 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	}
 
 	st := mgr.Status()
-	if !st.Boosted || st.Stack != StackWayland || st.CompositorPrio != 3 || st.XWaylandPrio != 2 || st.BoostedTIDCount != 3 {
+	if !st.Boosted || st.Stack != StackWayland || st.CompositorPrio != 3 || st.XWaylandPrio != 2 || st.BoostedTIDCount != 4 {
 		t.Fatalf("unexpected state after EnsureBoost(1): %+v", st)
 	}
 
-	// Verify kwin_wayland OTHER(1012), BATCH(1013), wrapper(100), Xwayland BATCH(1021) were NEVER touched.
+	// Verify kwin_wayland OTHER(1012), BATCH(1013), wrapper(100), Xwayland BATCH(1021) and shader OTHER(1023) were NEVER touched.
 	for _, op := range env.ops {
-		if op.TID == 100 || op.TID == 1012 || op.TID == 1013 || op.TID == 1021 {
+		if op.TID == 100 || op.TID == 1012 || op.TID == 1013 || op.TID == 1021 || op.TID == 1023 {
 			t.Fatalf("forbidden TID %d was modified: %+v", op.TID, op)
 		}
 	}
@@ -174,6 +178,8 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	assertThread(t, env, 101, 1010, config.SchedRR, 3, 0)
 	assertThread(t, env, 101, 1011, config.SchedRR, 3, 0)
 	assertThread(t, env, 102, 1020, config.SchedRR, 2, -12)
+	assertThread(t, env, 102, 1022, config.SchedRR, 2, 0)
+	assertThread(t, env, 102, 1023, config.SchedOther, 0, 0)
 
 	// Step 2: Ladder clamp test — RT task at priority 44 -> must clamp at 45 (below IRQ FF 50).
 	if err := mgr.EnsureBoost(44); err != nil {
@@ -182,6 +188,7 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	assertThread(t, env, 101, 1010, config.SchedRR, 45, 0)
 	assertThread(t, env, 101, 1011, config.SchedRR, 45, 0)
 	assertThread(t, env, 102, 1020, config.SchedRR, 45, -12)
+	assertThread(t, env, 102, 1022, config.SchedRR, 45, 0)
 
 	// Step 3: Restore -> must revert strictly to ORIGINAL pre-boost snapshot (NOT intermediate RR 3 / RR 2!).
 	env.ops = nil
@@ -196,6 +203,7 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	assertThread(t, env, 101, 1010, config.SchedRR, 1, 0)
 	assertThread(t, env, 101, 1011, config.SchedRR, 2, 0)
 	assertThread(t, env, 102, 1020, config.SchedOther, 0, -12)
+	assertThread(t, env, 102, 1022, config.SchedOther, 0, 0)
 
 	// Verify Xwayland (TID 1020) was restored with strict order:
 	// setscheduler(1020, SCHED_NORMAL without SCHED_RESET_ON_FORK, 0) BEFORE setpriority(1020, -12).
@@ -221,7 +229,9 @@ func TestX11BoostAndRestore(t *testing.T) {
 		threads: map[int][]procfs.ThreadStat{
 			200: {
 				{PID: 200, TID: 2000, Comm: "Xorg", Scheduler: config.SchedOther, Nice: 0},
-				{PID: 200, TID: 2001, Comm: "Xorg:sh0", Scheduler: config.SchedBatch, Nice: 19},
+				{PID: 200, TID: 2002, Comm: "Xorg:gdrv0", Scheduler: config.SchedOther, Nice: 0},
+				{PID: 200, TID: 2003, Comm: "Xorg:sh0", Scheduler: config.SchedOther, Nice: 0},
+				{PID: 200, TID: 2001, Comm: "Xorg:disk$0", Scheduler: config.SchedBatch, Nice: 19},
 			},
 			201: {
 				{PID: 201, TID: 2010, Comm: "kwin_x11", Scheduler: config.SchedOther, Nice: -12},
@@ -239,6 +249,8 @@ func TestX11BoostAndRestore(t *testing.T) {
 		t.Fatalf("expected StackX11, got %s", mgr.Status().Stack)
 	}
 	assertThread(t, env, 200, 2000, config.SchedRR, 12, 0)
+	assertThread(t, env, 200, 2002, config.SchedRR, 12, 0)
+	assertThread(t, env, 200, 2003, config.SchedOther, 0, 0) // shader compiler untouched
 	assertThread(t, env, 200, 2001, config.SchedBatch, 0, 19) // untouched
 	assertThread(t, env, 201, 2010, config.SchedRR, 11, -12)
 
@@ -246,6 +258,7 @@ func TestX11BoostAndRestore(t *testing.T) {
 		t.Fatalf("Restore: %v", err)
 	}
 	assertThread(t, env, 200, 2000, config.SchedOther, 0, 0)
+	assertThread(t, env, 200, 2002, config.SchedOther, 0, 0)
 	assertThread(t, env, 201, 2010, config.SchedOther, 0, -12)
 }
 

@@ -328,8 +328,9 @@ func (m *Manager) Restore() error {
 
 // shouldManageThread enforces the per-role thread selection policy:
 //   - kwin_wayland: ONLY its already-existing native SCHED_RR threads (never SCHED_OTHER or SCHED_BATCH).
-//   - Xwayland / Xorg / kwin_x11: ONLY their working SCHED_OTHER threads (or already-snapshotted TIDs
-//     whose priority is being updated on a ladder change); ignores SCHED_BATCH and native RT threads.
+//   - Xwayland / Xorg / kwin_x11: ONLY their latency-critical working SCHED_OTHER threads (e.g. main
+//     thread and :gdrv0 GPU submit, or already-snapshotted TIDs on a ladder update); ignores SCHED_BATCH,
+//     native RT threads, and heavy Mesa background workers (:sh0/:shlo0 shader compilers, :disk$, :traceq, llvmpipe).
 func (m *Manager) shouldManageThread(role TargetRole, st procfs.ThreadStat) bool {
 	if prev, alreadyManaged := m.snapshots[st.TID]; alreadyManaged && prev.Role == role {
 		return true
@@ -339,10 +340,30 @@ func (m *Manager) shouldManageThread(role TargetRole, st procfs.ThreadStat) bool
 	case RoleKWinWayland:
 		return st.Scheduler == config.SchedRR
 	case RoleXWayland, RoleXorg, RoleKWinX11:
-		return st.Scheduler == config.SchedOther
+		if st.Scheduler != config.SchedOther {
+			return false
+		}
+		return !isNonCriticalGraphicsWorker(st.Comm)
 	default:
 		return false
 	}
+}
+
+// isNonCriticalGraphicsWorker reports whether a thread comm belongs to a heavy background
+// Mesa/driver worker (shader compilation :sh0/:shlo0/:shader, disk cache :disk$0, trace :traceq0,
+// llvmpipe software rasterizer workers) that must not be promoted to RT.
+func isNonCriticalGraphicsWorker(comm string) bool {
+	if strings.HasPrefix(comm, "llvmpipe-") {
+		return true
+	}
+	idx := strings.LastIndexByte(comm, ':')
+	if idx < 0 || idx+1 >= len(comm) {
+		return false
+	}
+	suffix := comm[idx+1:]
+	return strings.HasPrefix(suffix, "sh") ||
+		strings.HasPrefix(suffix, "disk$") ||
+		strings.HasPrefix(suffix, "traceq")
 }
 
 func clampPrio(prio, maxPrio int) int {
