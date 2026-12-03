@@ -49,7 +49,25 @@ const (
 	WarnProfileNotFound           = "profile_not_found"
 	WarnUserProfileInvalid        = "user_profile_invalid"
 	WarnDeprecatedField           = "deprecated_field"
+	WarnGamemodeDetected          = "gamemoded_detected"
 )
+
+// ProcessWarning represents a structured runtime warning attached to a specific process
+// (e.g. a conflicting external wrapper such as gamemoderun/libgamemodeauto).
+// Exposed via daemon logs, IPC status/inspect JSON, dry-run, and terminal dashboards.
+type ProcessWarning struct {
+	Code    string `json:"code"`
+	Source  string `json:"source,omitempty"`
+	Message string `json:"message"`
+}
+
+// String formats the process warning concisely for CLI and log output.
+func (w ProcessWarning) String() string {
+	if w.Source != "" {
+		return fmt.Sprintf("[%s] %s (%s)", w.Code, w.Message, w.Source)
+	}
+	return fmt.Sprintf("[%s] %s", w.Code, w.Message)
+}
 
 // ConfigWarning represents a non-fatal configuration diagnostic, fallback notice, or safety warning.
 type ConfigWarning struct {

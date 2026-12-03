@@ -61,6 +61,7 @@ type InspectResult struct {
 	Contract    *config.Contract            `json:"contract,omitempty"`
 	Worker      *worker.Status              `json:"worker,omitempty"`
 	Threads     []enforcer.ThreadInspection `json:"threads,omitempty"`
+	Warnings    []config.ProcessWarning     `json:"warnings,omitempty"`
 }
 
 // DryRunEntry is a single matched process entry in a read-only dry-run report.
@@ -69,6 +70,7 @@ type DryRunEntry struct {
 	Identity config.ProcessIdentity      `json:"identity"`
 	Contract config.Contract             `json:"contract"`
 	Threads  []enforcer.ThreadInspection `json:"threads,omitempty"`
+	Warnings []config.ProcessWarning     `json:"warnings,omitempty"`
 }
 
 // DryRunReport summarizes what unfaird would enforce without touching the OS.
@@ -83,13 +85,16 @@ type DryRunReport struct {
 }
 
 type managedProc struct {
-	identity  config.ProcessIdentity
-	profile   *config.Profile
-	worker    *worker.Worker
-	current   config.Contract
-	applied   bool
-	rtReadyAt time.Time
-	warmupGen uint64
+	identity          config.ProcessIdentity
+	profile           *config.Profile
+	worker            *worker.Worker
+	current           config.Contract
+	applied           bool
+	rtReadyAt         time.Time
+	warmupGen         uint64
+	warnings          []config.ProcessWarning
+	warnedCodes       map[string]bool
+	gamemodeRechecked bool
 }
 
 type warmupTick struct {
@@ -467,6 +472,7 @@ func DryRunWithOptions(
 			PID:      item.identity.PID,
 			Identity: item.identity,
 			Contract: c,
+			Warnings: detectProcessWarnings(proc, item.identity.PID),
 		}
 		if includeThreads && inspector != nil {
 			if rows, err := inspector.InspectThreads(item.identity.PID, buildInspectTarget(c, topo)); err == nil {
@@ -502,9 +508,15 @@ func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) 
 	switch ev.Kind {
 	case sensors.ProcEventFork:
 		// Notify worker for child_tgid non-blockingly so Netlink reading never stalls.
-		if mp, ok := d.managed[ev.PID]; ok && mp.worker != nil {
-			mp.worker.NotifyFork()
-			return
+		if mp, ok := d.managed[ev.PID]; ok {
+			if !mp.gamemodeRechecked && len(mp.warnings) == 0 {
+				mp.gamemodeRechecked = true
+				d.refreshProcessWarnings(mp)
+			}
+			if mp.worker != nil {
+				mp.worker.NotifyFork()
+				return
+			}
 		}
 		// If a managed process forked a brand-new child process (child_pid == child_tgid != parent_tgid)
 		// that did not exec, inspect it so forked workers can be matched immediately.
@@ -575,12 +587,15 @@ func (d *Dispatcher) inspectAndMatchExec(ctx context.Context, pid int) {
 	if existing, exists := d.managed[pid]; exists {
 		existing.identity = id
 		existing.profile = prof
+		existing.gamemodeRechecked = false
+		d.refreshProcessWarnings(existing)
 		d.setWarmupDeadline(pid, existing, d.computeRTReadyAt(pid, prof, true))
 	} else {
 		mp := &managedProc{
 			identity: id,
 			profile:  prof,
 		}
+		d.refreshProcessWarnings(mp)
 		d.setWarmupDeadline(pid, mp, d.computeRTReadyAt(pid, prof, true))
 		d.managed[pid] = mp
 	}
@@ -628,6 +643,7 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 		if existing, exists := d.managed[p.PID]; exists {
 			existing.identity = p
 			existing.profile = prof
+			d.refreshProcessWarnings(existing)
 			if prof.RTDelayMS <= 0 {
 				d.clearWarmup(p.PID, existing)
 			} else if !existing.rtReadyAt.IsZero() {
@@ -644,6 +660,7 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 				identity: p,
 				profile:  prof,
 			}
+			d.refreshProcessWarnings(mp)
 			d.setWarmupDeadline(p.PID, mp, d.computeRTReadyAt(p.PID, prof, false))
 			d.managed[p.PID] = mp
 		}
@@ -850,8 +867,13 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 	managed := make([]worker.Status, 0, len(pids))
 	for _, pid := range pids {
 		mp := d.managed[pid]
+		d.refreshProcessWarnings(mp)
 		if mp.worker != nil {
-			managed = append(managed, mp.worker.Status())
+			st := mp.worker.Status()
+			if len(mp.warnings) > 0 {
+				st.Warnings = slices.Clone(mp.warnings)
+			}
+			managed = append(managed, st)
 		}
 	}
 	effectivePower := d.powerProfile
@@ -873,10 +895,14 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 
 func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, error) {
 	if mp, ok := d.managed[pid]; ok {
+		d.refreshProcessWarnings(mp)
 		c := mp.current
 		var ws *worker.Status
 		if mp.worker != nil {
 			st := mp.worker.Status()
+			if len(mp.warnings) > 0 {
+				st.Warnings = slices.Clone(mp.warnings)
+			}
 			ws = &st
 		}
 		res := InspectResult{
@@ -887,6 +913,7 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 			Managed:     true,
 			Contract:    &c,
 			Worker:      ws,
+			Warnings:    slices.Clone(mp.warnings),
 		}
 		if includeThreads {
 			if rows, err := d.enforcer.InspectThreads(pid, buildInspectTarget(c, d.topo)); err == nil {
@@ -900,6 +927,7 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 	if err != nil {
 		return InspectResult{}, err
 	}
+	warns := detectProcessWarnings(d.proc, pid)
 	prof := d.cfg.MatchProcessWithSelfPID(id, d.selfPID)
 	if prof == nil {
 		return InspectResult{
@@ -907,6 +935,7 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 			Identity: id,
 			Matched:  false,
 			Managed:  false,
+			Warnings: warns,
 		}, nil
 	}
 
@@ -924,6 +953,7 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 		ProfileName: prof.Name,
 		Managed:     false,
 		Contract:    &c,
+		Warnings:    warns,
 	}
 	if includeThreads {
 		if rows, err := d.enforcer.InspectThreads(pid, buildInspectTarget(c, d.topo)); err == nil {
@@ -1073,12 +1103,61 @@ func (d *Dispatcher) handleWarmupTick(ctx context.Context, tick warmupTick) {
 	}
 	delete(d.warmupTimers, tick.pid)
 	mp.rtReadyAt = time.Time{}
+	d.refreshProcessWarnings(mp)
 	d.logger.Info("dispatcher: RT warm-up finished, reconciling",
 		"pid", tick.pid,
 		"comm", mp.identity.Comm,
 		"profile", mp.profile.Name,
 	)
 	d.reconcile(ctx)
+}
+
+const gamemodeWarningMessage = "gamemoded detected — please remove gamemoderun from launch options"
+
+func detectProcessWarnings(proc procfs.Reader, pid int) []config.ProcessWarning {
+	det, ok := proc.(procfs.GamemodeDetector)
+	if !ok {
+		return nil
+	}
+	res, err := det.DetectGamemode(pid)
+	if err != nil || !res.Detected {
+		return nil
+	}
+	return []config.ProcessWarning{
+		{
+			Code:    config.WarnGamemodeDetected,
+			Source:  res.Source,
+			Message: gamemodeWarningMessage,
+		},
+	}
+}
+
+func (d *Dispatcher) refreshProcessWarnings(mp *managedProc) {
+	if mp == nil {
+		return
+	}
+	warns := detectProcessWarnings(d.proc, mp.identity.PID)
+	mp.warnings = warns
+	if len(warns) == 0 {
+		return
+	}
+	if mp.warnedCodes == nil {
+		mp.warnedCodes = make(map[string]bool, len(warns))
+	}
+	for _, w := range warns {
+		if mp.warnedCodes[w.Code] {
+			continue
+		}
+		mp.warnedCodes[w.Code] = true
+		d.logger.Warn("dispatcher: conflicting wrapper detected on managed process",
+			"code", w.Code,
+			"pid", mp.identity.PID,
+			"comm", mp.identity.Comm,
+			"profile", mp.profile.Name,
+			"source", w.Source,
+			"message", w.Message,
+		)
+	}
 }
 
 // clampContractForRTWarmup holds a newly started RT-eligible process (including any RT rules

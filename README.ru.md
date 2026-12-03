@@ -322,7 +322,7 @@ unfaird dry-run --config /etc/unfaird/config.hjson --power-profile performance -
 - **`ananicy-cpp` — конфликт решается автоматически:** `unfaird.service` на `start` (`ExecStartPre=+-`) и `reload` (`ExecReload=+-`) запускает `unfaird ananicy sync --quiet-if-absent` и атомарно создаёт no-op файлы `/etc/ananicy.d/99-unfaird-*.rules` (с маркером `# unfaird-managed: true`) строго для активных `enabled_profiles` и композиторов. Ручные правила пользователя не трогаются никогда, а `pacman -Rns unfaird` чисто удаляет все созданные файлы.
 - **`gamemoded` (`gamemoderun` / `gamemodeauto`) — рекомендуется убрать из параметров запуска игр:**
   > [!WARNING]
-  > **Убери `gamemoderun` / `gamemodeauto`** из параметров запуска игр, которыми управляет `unfairD`. `gamemoded` подсовывает свои настройки планировщика и принудительно пинит ядра (`pin_cores`), что мешает `unfairD` управлять `affinity`, попотоковой изоляцией и Live Hot-Swap откатом к `all`.
+  > **Убери `gamemoderun` / `gamemodeauto`** из параметров запуска игр, которыми управляет `unfairD`. `gamemoded` подсовывает свои настройки планировщика и принудительно пинит ядра (`pin_cores`), что мешает `unfairD` управлять `affinity`, попотоковой изоляцией и Live Hot-Swap откатом к `all`. `unfairD` автоматически обнаруживает `libgamemodeauto.so` (через `/proc/<pid>/maps`, `LD_PRELOAD` и живых родителей-обёрток) и показывает предупреждение `gamemoded_detected` в логах демона, `watch`, `status`, `inspect`, `dry-run` и `--json`.
 
 ---
 

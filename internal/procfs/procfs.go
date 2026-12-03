@@ -1,6 +1,7 @@
 package procfs
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	defaultClockTicks uint64 = 100 // Linux USER_HZ fallback when AT_CLKTCK is unavailable
-	auxvATClkTck      uint64 = 17  // <linux/auxvec.h> AT_CLKTCK
+	defaultClockTicks        uint64 = 100 // Linux USER_HZ fallback when AT_CLKTCK is unavailable
+	auxvATClkTck             uint64 = 17  // <linux/auxvec.h> AT_CLKTCK
+	maxGamemodeAncestorDepth        = 8   // covers Steam -> reaper -> pv-wrap -> srt-bwrap -> proton -> wine -> game
 )
 
 // Linux kernel scheduling policy constants (<linux/sched.h>).
@@ -38,6 +40,7 @@ const (
 type ThreadStat struct {
 	PID            int              `json:"pid"`
 	TID            int              `json:"tid"`
+	PPID           int              `json:"ppid,omitempty"`
 	Comm           string           `json:"comm"`
 	State          string           `json:"state"`
 	Nice           int              `json:"nice"`
@@ -60,6 +63,21 @@ type Reader interface {
 // (field 22 starttime) and /proc/uptime so cold-start resyncs can skip rt_delay_ms on old processes.
 type AgeReader interface {
 	ProcessAge(pid int) (time.Duration, error)
+}
+
+// GamemodeDetection describes a detected gamemoded / gamemoderun wrapper on a process
+// or one of its live wrapper ancestors.
+type GamemodeDetection struct {
+	Detected    bool   `json:"detected"`
+	Source      string `json:"source,omitempty"`
+	AncestorPID int    `json:"ancestor_pid,omitempty"`
+}
+
+// GamemodeDetector is an optional extension to Reader for detecting whether a process
+// (or a live ancestor wrapper such as Steam reaper / shell script) was launched via
+// gamemoderun / libgamemodeauto.so.
+type GamemodeDetector interface {
+	DetectGamemode(pid int) (GamemodeDetection, error)
 }
 
 // LinuxReader reads process and thread metadata from a Linux procfs mount.
@@ -215,6 +233,10 @@ func ParseStatLine(pid int, line string) (ThreadStat, error) {
 		return ThreadStat{}, fmt.Errorf("procfs: stat line has %d fields after comm, need >= 39", len(rest))
 	}
 
+	ppidVal, err := strconv.Atoi(rest[1]) // Field 4: ppid
+	if err != nil {
+		return ThreadStat{}, fmt.Errorf("procfs: parse ppid: %w", err)
+	}
 	niceVal, err := strconv.Atoi(rest[16]) // Field 19: nice
 	if err != nil {
 		return ThreadStat{}, fmt.Errorf("procfs: parse nice: %w", err)
@@ -238,6 +260,7 @@ func ParseStatLine(pid int, line string) (ThreadStat, error) {
 	return ThreadStat{
 		PID:            pid,
 		TID:            tid,
+		PPID:           ppidVal,
 		Comm:           comm,
 		State:          rest[0],
 		Nice:           niceVal,
@@ -369,4 +392,175 @@ func formatCmdline(raw []byte) string {
 		return ""
 	}
 	return string(bytes.ReplaceAll(raw, []byte{0}, []byte{' '}))
+}
+
+// DetectGamemode checks whether pid (or one of its live wrapper ancestors up to
+// maxGamemodeAncestorDepth hops) was launched via gamemoderun / libgamemodeauto.so.
+//
+// Strictly matches libgamemodeauto.so* (NOT bare libgamemode.so*) so tools like
+// MangoHud that merely dlopen libgamemode.so to query status never trigger false positives.
+// Checks /proc/<pid>/maps (readable by User=unfaird via CAP_SYS_PTRACE) and best-effort
+// /proc/<pid>/environ LD_PRELOAD (ignoring EACCES on 0400 cross-user environ files).
+func (r *LinuxReader) DetectGamemode(pid int) (GamemodeDetection, error) {
+	if pid <= 0 {
+		return GamemodeDetection{}, nil
+	}
+	if lib, ok := r.findGamemodeInMaps(pid); ok {
+		return GamemodeDetection{
+			Detected: true,
+			Source:   "maps: " + lib,
+		}, nil
+	}
+	if lib, ok := r.findGamemodeInEnviron(pid); ok {
+		return GamemodeDetection{
+			Detected: true,
+			Source:   "LD_PRELOAD: " + lib,
+		}, nil
+	}
+
+	visited := map[int]struct{}{pid: {}}
+	cur := pid
+	for depth := 0; depth < maxGamemodeAncestorDepth; depth++ {
+		ppid, _, err := r.readPIDParent(cur)
+		if err != nil || ppid <= 1 {
+			break
+		}
+		if _, seen := visited[ppid]; seen {
+			break
+		}
+		visited[ppid] = struct{}{}
+
+		_, comm, _ := r.readPIDParent(ppid)
+		label := fmt.Sprintf("ancestor PID %d", ppid)
+		if comm != "" {
+			label = fmt.Sprintf("ancestor PID %d (%s)", ppid, comm)
+		}
+
+		if lib, ok := r.findGamemodeInMaps(ppid); ok {
+			return GamemodeDetection{
+				Detected:    true,
+				Source:      label + " maps: " + lib,
+				AncestorPID: ppid,
+			}, nil
+		}
+		if lib, ok := r.findGamemodeInEnviron(ppid); ok {
+			return GamemodeDetection{
+				Detected:    true,
+				Source:      label + " LD_PRELOAD: " + lib,
+				AncestorPID: ppid,
+			}, nil
+		}
+		cur = ppid
+	}
+	return GamemodeDetection{}, nil
+}
+
+func (r *LinuxReader) readPIDParent(pid int) (ppid int, comm string, err error) {
+	statPath := filepath.Join(r.Root, strconv.Itoa(pid), "stat")
+	data, err := os.ReadFile(statPath)
+	if err != nil {
+		return 0, "", err
+	}
+	st, err := ParseStatLine(pid, string(data))
+	if err != nil {
+		return 0, "", err
+	}
+	return st.PPID, st.Comm, nil
+}
+
+func (r *LinuxReader) findGamemodeInMaps(pid int) (string, bool) {
+	f, err := os.Open(filepath.Join(r.Root, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !containsFoldASCII(line, "libgamemodeauto.so") {
+			continue
+		}
+		path := parseMapsPathname(line)
+		if lib, ok := matchGamemodeAutoLib(path); ok {
+			return lib, true
+		}
+	}
+	return "", false
+}
+
+func (r *LinuxReader) findGamemodeInEnviron(pid int) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join(r.Root, strconv.Itoa(pid), "environ"))
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	return findGamemodeInEnvironBytes(raw)
+}
+
+func findGamemodeInEnvironBytes(raw []byte) (string, bool) {
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if !bytes.HasPrefix(entry, []byte("LD_PRELOAD=")) {
+			continue
+		}
+		val := string(entry[len("LD_PRELOAD="):])
+		tokens := strings.FieldsFunc(val, func(r rune) bool {
+			return r == ':' || r == ' ' || r == '\t'
+		})
+		for _, tok := range tokens {
+			if lib, ok := matchGamemodeAutoLib(tok); ok {
+				return lib, true
+			}
+		}
+	}
+	return "", false
+}
+
+// parseMapsPathname extracts the optional 6th field (pathname) from a /proc/<pid>/maps line,
+// preserving spaces inside file paths.
+func parseMapsPathname(line string) string {
+	i := 0
+	n := len(line)
+	for field := 0; field < 5; field++ {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return ""
+		}
+		for i < n && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+	}
+	for i < n && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= n {
+		return ""
+	}
+	return strings.TrimSpace(line[i:])
+}
+
+func matchGamemodeAutoLib(token string) (string, bool) {
+	token = strings.TrimSpace(token)
+	token = strings.TrimSuffix(token, " (deleted)")
+	if token == "" {
+		return "", false
+	}
+	base := filepath.Base(token)
+	lower := strings.ToLower(base)
+	if lower == "libgamemodeauto.so" || strings.HasPrefix(lower, "libgamemodeauto.so.") {
+		return base, true
+	}
+	return "", false
+}
+
+func containsFoldASCII(s, substr string) bool {
+	if len(substr) == 0 {
+		return true
+	}
+	if len(s) < len(substr) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), substr)
 }

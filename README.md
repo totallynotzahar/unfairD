@@ -322,7 +322,7 @@ Create `/etc/unfaird/profiles/user/mygame.hjson` and add `"mygame"` to `enabled_
 - **`ananicy-cpp` — handled automatically:** `unfaird.service` runs `unfaird ananicy sync --quiet-if-absent` on `start` (`ExecStartPre=+-`) and `reload` (`ExecReload=+-`), atomically generating `/etc/ananicy.d/99-unfaird-*.rules` (marked `# unfaird-managed: true`) strictly for active `enabled_profiles` and managed compositors. Hand-written user rules are never touched, and `pacman -Rns unfaird` cleans up all managed files automatically.
 - **`gamemoded` (`gamemoderun` / `gamemodeauto`) — remove from game launch options:**
   > [!WARNING]
-  > Do **not** wrap `unfairD`-managed games with `gamemoderun` or `gamemodeauto`. `gamemoded` injects its own scheduling settings and pins CPU cores (`pin_cores`), which directly conflicts with `unfairD`'s semantic `affinity`, per-thread isolation, and Live Hot-Swap revert to `all`.
+  > Do **not** wrap `unfairD`-managed games with `gamemoderun` or `gamemodeauto`. `gamemoded` injects its own scheduling settings and pins CPU cores (`pin_cores`), which directly conflicts with `unfairD`'s semantic `affinity`, per-thread isolation, and Live Hot-Swap revert to `all`. `unfairD` automatically detects `libgamemodeauto.so` (via `/proc/<pid>/maps`, `LD_PRELOAD`, and live wrapper ancestors) and surfaces a `gamemoded_detected` warning in daemon logs, `watch`, `status`, `inspect`, `dry-run`, and `--json`.
 
 ---
 

@@ -31,7 +31,7 @@ TimeoutStopSec=10s
 #   CAP_SYS_NICE     - per-TID sched_setscheduler / setpriority / sched_setaffinity
 #   CAP_SYS_RESOURCE - raising/restoring per-PID RLIMIT_RTTIME via prlimit64 (rtkit/PipeWire guard)
 #   CAP_NET_ADMIN    - Netlink CN_IDX_PROC subscription & SO_RCVBUFFORCE
-#   CAP_SYS_PTRACE   - reading /proc/<pid>/exe across users
+#   CAP_SYS_PTRACE   - reading /proc/<pid>/exe and /proc/<pid>/maps across users
 AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
 CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
 

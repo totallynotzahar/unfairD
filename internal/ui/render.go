@@ -287,7 +287,11 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 			if proc.Contract.HasRT() {
 				rtTag = " " + s.paint(ansiBold+ansiBMag, fmt.Sprintf("[RT≤%d]", proc.Contract.MaxRT()))
 			}
-			header := fmt.Sprintf("%s %-6d  %s  %s %s%s%s",
+			gamemodeTag := ""
+			if hasProcessWarning(proc.Warnings, config.WarnGamemodeDetected) {
+				gamemodeTag = " " + s.paint(ansiBold+ansiBYellow, "[!gamemoded]")
+			}
+			header := fmt.Sprintf("%s %-6d  %s  %s %s%s%s%s",
 				s.dim("PID"),
 				proc.PID,
 				s.bold(truncate(proc.Identity.Comm, 18)),
@@ -295,6 +299,7 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 				s.dim("("+string(proc.Contract.WorkerMode)+")"),
 				rtTag,
 				warmupTag,
+				gamemodeTag,
 			)
 			s.boxLine(w, header)
 
@@ -306,6 +311,10 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 				s.dim("Protected:"), proc.LastResult.SkippedProtected,
 			)
 			s.boxLine(w, summary)
+
+			for _, pw := range proc.Warnings {
+				s.boxLine(w, "  "+s.paint(ansiBold+ansiBYellow, "WARN:")+" "+s.yellow(truncate(pw.Message, s.width-14)))
+			}
 
 			if proc.LastErr != "" {
 				s.boxLine(w, "  "+s.red("Last error: "+truncate(proc.LastErr, s.width-20)))
@@ -361,6 +370,12 @@ func RenderInspect(w io.Writer, res dispatcher.InspectResult, opts Options) {
 	}
 	if res.Identity.Cmdline != "" {
 		s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Cmdline:"), truncate(res.Identity.Cmdline, s.width-18)))
+	}
+	for _, pw := range res.Warnings {
+		s.boxLine(w, fmt.Sprintf("%s %s", s.paint(ansiBold+ansiBYellow, "WARN:"), s.yellow(truncate(pw.Message, s.width-12))))
+		if pw.Source != "" {
+			s.boxLine(w, fmt.Sprintf("  %s %s", s.dim("Detected via:"), s.dim(truncate(pw.Source, s.width-20))))
+		}
 	}
 	if !res.Matched {
 		s.boxBottom(w)
@@ -529,13 +544,21 @@ func RenderDryRun(w io.Writer, cfgPath string, activeProfiles int, report dispat
 			if idx > 0 {
 				s.boxSep(w)
 			}
-			s.boxLine(w, fmt.Sprintf("%s %-6d  %s  %s  %s  %s",
+			gamemodeTag := ""
+			if hasProcessWarning(entry.Warnings, config.WarnGamemodeDetected) {
+				gamemodeTag = " " + s.paint(ansiBold+ansiBYellow, "[!gamemoded]")
+			}
+			s.boxLine(w, fmt.Sprintf("%s %-6d  %s  %s  %s  %s%s",
 				s.dim("PID"), entry.PID,
 				s.bold(truncate(entry.Identity.Comm, 18)),
 				s.cyan("["+entry.Contract.ProfileName+"]"),
 				s.dim("("+string(entry.Contract.WorkerMode)+")"),
 				s.policyBadge(entry.Contract.Policy().String()),
+				gamemodeTag,
 			))
+			for _, pw := range entry.Warnings {
+				s.boxLine(w, "  "+s.paint(ansiBold+ansiBYellow, "WARN:")+" "+s.yellow(truncate(pw.Message, s.width-14)))
+			}
 			for _, step := range entry.Contract.Trace {
 				reason := ""
 				if step.Reason != "" {
@@ -738,6 +761,15 @@ func renderWarningsBox(w io.Writer, warnings []config.ConfigWarning, s styler) {
 		s.boxLine(w, s.yellow("WARN ")+truncate(warn.String(), s.width-12))
 	}
 	s.boxBottom(w)
+}
+
+func hasProcessWarning(warnings []config.ProcessWarning, code string) bool {
+	for _, w := range warnings {
+		if w.Code == code {
+			return true
+		}
+	}
+	return false
 }
 
 func formatBoolBadge(s styler, v bool) string {

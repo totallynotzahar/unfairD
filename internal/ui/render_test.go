@@ -106,3 +106,78 @@ func TestRenderStatusAndInspectNoColor(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderGamemodeWarnings(t *testing.T) {
+	pw := config.ProcessWarning{
+		Code:    config.WarnGamemodeDetected,
+		Source:  "maps: libgamemodeauto.so.0.0.0",
+		Message: "gamemoded detected — please remove gamemoderun from launch options",
+	}
+	contract := config.Contract{
+		ProfileName: "csgo",
+		Scheduler:   config.SchedOther,
+		Nice:        -20,
+		Affinity:    topology.RoleAll,
+		WorkerMode:  config.WorkerRolling,
+	}
+
+	// RenderStatus (used by unfaird watch and unfaird status)
+	var buf bytes.Buffer
+	st := dispatcher.DaemonStatus{
+		PowerProfile:         "performance",
+		PowerProfilesEnabled: true,
+		CompositorStack:      "wayland",
+		Managed: []worker.Status{
+			{
+				PID:      4242,
+				Identity: config.ProcessIdentity{PID: 4242, Comm: "csgo_linux64"},
+				Contract: contract,
+				Warnings: []config.ProcessWarning{pw},
+			},
+		},
+	}
+	RenderStatus(&buf, st, "0.1.0", Options{Color: false, Width: 96})
+	for _, want := range []string{"[!gamemoded]", "WARN: gamemoded detected"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("RenderStatus missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	// RenderInspect (used by unfaird inspect and unfaird watch --pid)
+	buf.Reset()
+	RenderInspect(&buf, dispatcher.InspectResult{
+		PID:         4242,
+		Identity:    config.ProcessIdentity{PID: 4242, Comm: "csgo_linux64"},
+		Matched:     true,
+		ProfileName: "csgo",
+		Managed:     true,
+		Contract:    &contract,
+		Warnings:    []config.ProcessWarning{pw},
+	}, Options{Color: false, Width: 96})
+	for _, want := range []string{"WARN: gamemoded detected", "libgamemodeauto.so.0.0.0"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("RenderInspect missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	// RenderDryRun
+	buf.Reset()
+	RenderDryRun(&buf, "/etc/unfaird/config.hjson", 1, dispatcher.DryRunReport{
+		PowerProfile:         "performance",
+		PowerProfilesEnabled: true,
+		CompositorStack:      "wayland",
+		Entries: []dispatcher.DryRunEntry{
+			{
+				PID:      4242,
+				Identity: config.ProcessIdentity{PID: 4242, Comm: "csgo_linux64"},
+				Contract: contract,
+				Warnings: []config.ProcessWarning{pw},
+			},
+		},
+	}, Options{Color: false, Width: 96})
+	for _, want := range []string{"[!gamemoded]", "WARN: gamemoded detected"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("RenderDryRun missing %q:\n%s", want, buf.String())
+		}
+	}
+}

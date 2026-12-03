@@ -1,11 +1,14 @@
 package dispatcher
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +56,7 @@ type fakeSystem struct {
 	affinities map[int][]int
 	rlimits    map[int]enforcer.Rlimit
 	ages       map[int]time.Duration
+	gamemode   map[int]procfs.GamemodeDetection
 	defaultCPU []int
 	log        []syscallRecord
 }
@@ -64,8 +68,25 @@ func newFakeSystem(allCPUs []int) *fakeSystem {
 		affinities: make(map[int][]int),
 		rlimits:    make(map[int]enforcer.Rlimit),
 		ages:       make(map[int]time.Duration),
+		gamemode:   make(map[int]procfs.GamemodeDetection),
 		defaultCPU: slices.Clone(allCPUs),
 	}
+}
+
+func (f *fakeSystem) setGamemode(pid int, det procfs.GamemodeDetection) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !det.Detected {
+		delete(f.gamemode, pid)
+		return
+	}
+	f.gamemode[pid] = det
+}
+
+func (f *fakeSystem) DetectGamemode(pid int) (procfs.GamemodeDetection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gamemode[pid], nil
 }
 
 func (f *fakeSystem) addProcess(id config.ProcessIdentity, threads []procfs.ThreadStat) {
@@ -1425,5 +1446,144 @@ func TestModel2A_PerThreadRT_Warmup_LiveHotSwap_And_Shutdown(t *testing.T) {
 	}
 	if idxLastCritRevert < 0 || idxCompRestore < 0 || idxLastCritRevert >= idxCompRestore {
 		t.Fatalf("shutdown critical revert (%d) must precede compositor Restore (%d)", idxLastCritRevert, idxCompRestore)
+	}
+}
+
+func TestGamemodeDetectionInStatusInspectDryRunAndLateExec(t *testing.T) {
+	cfg := loadTestConfig(t)
+	topo := testHybridTopology()
+	sys := newFakeSystem(topo.All)
+
+	// Managed game running at cold start under gamemoderun.
+	sys.addProcess(
+		config.ProcessIdentity{PID: 600, Comm: "osu!", Exe: "/opt/osu/osu!"},
+		[]procfs.ThreadStat{{PID: 600, TID: 600, Comm: "osu!", Scheduler: config.SchedOther}},
+	)
+	sys.setGamemode(600, procfs.GamemodeDetection{
+		Detected: true,
+		Source:   "maps: libgamemodeauto.so.0.0.0",
+	})
+
+	// Unmatched process also wrapped in gamemoderun (verifies Inspect works for unmanaged PIDs too).
+	sys.addProcess(
+		config.ProcessIdentity{PID: 700, Comm: "random_game", Exe: "/games/random_game"},
+		[]procfs.ThreadStat{{PID: 700, TID: 700, Comm: "random_game", Scheduler: config.SchedOther}},
+	)
+	sys.setGamemode(700, procfs.GamemodeDetection{
+		Detected: true,
+		Source:   "LD_PRELOAD: libgamemodeauto.so.0",
+	})
+
+	// 1. DryRun attaches structured gamemoded warning to matched process.
+	dry, err := DryRun(cfg, sys, "performance", 99999)
+	if err != nil {
+		t.Fatalf("DryRun: %v", err)
+	}
+	if len(dry.Entries) != 1 || len(dry.Entries[0].Warnings) != 1 {
+		t.Fatalf("expected 1 dry-run entry with 1 warning, got %+v", dry.Entries)
+	}
+	if dry.Entries[0].Warnings[0].Code != config.WarnGamemodeDetected {
+		t.Fatalf("unexpected dry-run warning: %+v", dry.Entries[0].Warnings[0])
+	}
+
+	// 2. Live dispatcher: captures logs to assert single WARN per PID without spam.
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	enf := enforcer.New(sys, sys)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("balanced")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		Logger:      logger,
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("dispatcher.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = disp.Run(ctx)
+	}()
+	stopped := false
+	stopDisp := func() {
+		if !stopped {
+			stopped = true
+			cancel()
+			<-runDone
+		}
+	}
+	defer stopDisp()
+	<-disp.Ready()
+
+	// Repeated Status calls should report the warning AND log it only once for PID 600.
+	st1, err := disp.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status(1): %v", err)
+	}
+	if len(st1.Managed) != 1 || len(st1.Managed[0].Warnings) != 1 || st1.Managed[0].Warnings[0].Code != config.WarnGamemodeDetected {
+		t.Fatalf("expected gamemoded warning on PID 600 in Status, got %+v", st1.Managed)
+	}
+	_, _ = disp.Status(ctx)
+
+	// Inspect both managed PID 600 and unmanaged PID 700.
+	insp600, err := disp.Inspect(ctx, 600)
+	if err != nil || len(insp600.Warnings) != 1 || insp600.Warnings[0].Code != config.WarnGamemodeDetected {
+		t.Fatalf("Inspect(600): err=%v warnings=%+v", err, insp600.Warnings)
+	}
+	insp700, err := disp.Inspect(ctx, 700)
+	if err != nil || insp700.Matched || len(insp700.Warnings) != 1 || insp700.Warnings[0].Code != config.WarnGamemodeDetected {
+		t.Fatalf("Inspect(700): err=%v matched=%v warnings=%+v", err, insp700.Matched, insp700.Warnings)
+	}
+
+	// 3. Simulate EXEC where libgamemodeauto.so is mapped slightly AFTER execve (caught on first FORK).
+	sys.addProcess(
+		config.ProcessIdentity{PID: 601, Comm: "osu!", Exe: "/opt/osu/osu!"},
+		[]procfs.ThreadStat{{PID: 601, TID: 601, Comm: "osu!", Scheduler: config.SchedOther}},
+	)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 601, TID: 601}
+	waitUntil(t, 2*time.Second, "PID 601 managed", func() bool {
+		st, err := disp.Status(ctx)
+		return err == nil && len(st.Managed) == 2
+	})
+
+	// Now ld-linux finishes mapping libgamemodeauto.so and the game forks its first thread.
+	sys.setGamemode(601, procfs.GamemodeDetection{
+		Detected: true,
+		Source:   "maps: libgamemodeauto.so.0.0.0",
+	})
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventFork, PID: 601, TID: 602, ParentPID: 601}
+
+	waitUntil(t, 2*time.Second, "PID 601 late gamemoded warning detected", func() bool {
+		st, err := disp.Status(ctx)
+		if err != nil {
+			return false
+		}
+		for _, m := range st.Managed {
+			if m.PID == 601 && len(m.Warnings) == 1 && m.Warnings[0].Code == config.WarnGamemodeDetected {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Stop dispatcher before reading logBuf so -race sees a clean happens-before boundary.
+	stopDisp()
+
+	// Ensure log deduplication: exactly 2 warn lines (one for PID 600, one for PID 601).
+	warnCount := strings.Count(logBuf.String(), "code=gamemoded_detected")
+	if warnCount != 2 {
+		t.Fatalf("expected exactly 2 deduplicated gamemoded_detected log warnings, got %d:\n%s", warnCount, logBuf.String())
 	}
 }
