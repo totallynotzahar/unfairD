@@ -8,10 +8,10 @@
   name: "sunshine"
   description: "Sunshine game streaming host"
   meta: {
-    summary: "Runs Sunshine at FIFO 3 across all cores in performance (OTHER -20 in balanced) so capture and encoding never starve behind RT games."
-    why: "Keeps the streaming host strictly above RT games (e.g. osu! FIFO 2/1) while the graphical compositor stays +2 steps higher (RR 5)."
+    summary: "Places Sunshine at FIFO 3 across all cores in performance (OTHER -20 in balanced): strictly above any game profile, yet strictly below the graphical compositor stack (Wayland > [Xwayland] > Sunshine > games)."
+    why: "Sunshine is as latency-critical as the display stack, but it depends on compositors to deliver frames for capture — so it must sit below Wayland (and below Xwayland when XWayland is in use, or directly below Wayland when unused) while staying strictly above games so capture/encoding never starves."
     caveats: [
-      "Keep compositor.enabled=true so the compositor remains above FIFO 3."
+      "Keep compositor.enabled=true so Wayland (+2 -> RR 5) and Xwayland when active (+1 -> RR 4) always stay above Sunshine (FIFO 3)."
       "Not yet field-benchmarked on dedicated streaming hardware."
     ]
     risk: "medium"

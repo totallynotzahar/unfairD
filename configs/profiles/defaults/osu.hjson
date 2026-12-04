@@ -26,10 +26,10 @@
   name: "osu"
   description: "osu! (Lazer / Stable) — low-latency rhythm game (Input FF 2 > Gameplay FF 1)"
   meta: {
-    summary: "Isolates osu! input (FIFO 2) and gameplay/GPU/audio (FIFO 1) on physical P-cores in performance while keeping GC, shaders, and .NET background threads in SCHED_OTHER."
-    why: "Prevents background .NET thread pools, JIT, and shader compilation from competing with input/draw/update threads on hybrid CPUs without blocking PipeWire or BASS native RT audio."
+    summary: "Isolates lightweight critical osu! threads — input (FIFO 2) and gameplay/GPU/audio (FIFO 1) — on physical P-cores in performance while leaving heavy background work to SCHED_OTHER."
+    why: "Critical osu! threads consume modest CPU, making them safe to promote to RT on physical P-cores, whereas heavy .NET thread pools, JIT, and shader compilation are handled much better by scx_lavd across all cores without blocking PipeWire or BASS native RT audio."
     tested_on: [
-      "ASUS Vivobook S 16 (Core 5 210H, CachyOS, scx_lavd, KDE Plasma Wayland + XWayland)"
+      "ASUS Vivobook S 16 (Core 5 210H, CachyOS, scx_lavd, KDE Plasma native Wayland)"
     ]
     caveats: [
       "RT FIFO and p_cores_phys pinning activate only in the performance power plan (or always if power_profiles sensor is disabled)."
