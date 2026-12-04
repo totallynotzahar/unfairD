@@ -8,6 +8,7 @@ import (
 	"github.com/totallynotzahar/unfairD/internal/compositor"
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/dispatcher"
+	"github.com/totallynotzahar/unfairD/internal/doctor"
 	"github.com/totallynotzahar/unfairD/internal/enforcer"
 	"github.com/totallynotzahar/unfairD/internal/topology"
 	"github.com/totallynotzahar/unfairD/internal/worker"
@@ -178,6 +179,61 @@ func TestRenderGamemodeWarnings(t *testing.T) {
 	for _, want := range []string{"[!gamemoded]", "WARN: gamemoded detected"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Fatalf("RenderDryRun missing %q:\n%s", want, buf.String())
+		}
+	}
+}
+
+func TestRenderPausedStatusMetaAndDoctor(t *testing.T) {
+	var buf bytes.Buffer
+
+	// Paused status
+	RenderStatus(&buf, dispatcher.DaemonStatus{
+		Paused:               true,
+		PowerProfile:         "performance",
+		PowerProfilesEnabled: true,
+		CompositorStack:      "wayland",
+	}, "0.1.0", Options{Color: false, Width: 96})
+	for _, want := range []string{"PAUSED", "unfaird resume", "all managed scheduling tweaks have been reverted"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("RenderStatus paused missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	// ProfileShow with meta
+	buf.Reset()
+	RenderProfileShow(&buf, &config.Profile{
+		Name:       "osu",
+		WorkerMode: config.WorkerRolling,
+		Meta: config.ProfileMeta{
+			Summary:  "Isolates osu! critical threads.",
+			Why:      "Avoids background contention.",
+			TestedOn: []string{"ASUS Vivobook S 16"},
+			Caveats:  []string{"Requires performance plan for RT."},
+			Risk:     config.RiskMedium,
+		},
+		General: config.Policy{Scheduler: config.SchedOther, Affinity: topology.RoleAll},
+	}, Options{Color: false, Width: 96})
+	for _, want := range []string{"PROFILE METADATA", "medium", "Isolates osu!", "ASUS Vivobook S 16", "Requires performance plan"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("RenderProfileShow meta missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	// RenderDoctor
+	buf.Reset()
+	RenderDoctor(&buf, doctor.Report{
+		Version:    "0.1.0",
+		ConfigPath: "/etc/unfaird/config.hjson",
+		SocketPath: "/run/unfaird/control.sock",
+		Checks: []doctor.Check{
+			{ID: "kernel", Name: "Kernel & RT Throttle", Status: doctor.StatusOK, Summary: "6.12.5-cachyos"},
+			{ID: "ananicy", Name: "ananicy-cpp Coexistence", Status: doctor.StatusWarn, Summary: "out of sync", Hint: "sudo unfaird ananicy sync"},
+		},
+		Summary: doctor.Summary{OK: 1, Warn: 1, Overall: doctor.StatusWarn},
+	}, Options{Color: false, Width: 96})
+	for _, want := range []string{"DOCTOR (READ-ONLY)", "[OK]", "[WARN]", "6.12.5-cachyos", "sudo unfaird ananicy sync", "ok: 1"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("RenderDoctor missing %q:\n%s", want, buf.String())
 		}
 	}
 }

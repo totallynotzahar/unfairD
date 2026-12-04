@@ -32,6 +32,8 @@ type Handler interface {
 	Inspect(ctx context.Context, pid int) (dispatcher.InspectResult, error)
 	Reload(ctx context.Context, configPath string) (ReloadResult, error)
 	Override(ctx context.Context, target string, pol *config.Policy, clear bool) (OverrideResult, error)
+	Pause(ctx context.Context) (dispatcher.PauseResult, error)
+	Resume(ctx context.Context) (dispatcher.PauseResult, error)
 }
 
 // ThreadInspectHandler is an optional extension of Handler supporting per-thread inspection (`inspect --threads`).
@@ -237,6 +239,20 @@ func (s *Server) dispatch(ctx context.Context, req Request) Response {
 			return errorResponse(errors.New("override requires target (profile name or pid:<N>)"))
 		}
 		res, err := s.handler.Override(reqCtx, req.Target, req.Policy, req.Clear)
+		if err != nil {
+			return errorResponse(err)
+		}
+		return okResponse(res)
+
+	case ActionPause:
+		res, err := s.handler.Pause(reqCtx)
+		if err != nil {
+			return errorResponse(err)
+		}
+		return okResponse(res)
+
+	case ActionResume:
+		res, err := s.handler.Resume(reqCtx)
 		if err != nil {
 			return errorResponse(err)
 		}

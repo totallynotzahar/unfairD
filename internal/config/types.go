@@ -795,23 +795,79 @@ type MatchSpec struct {
 	excludeRe *regexp.Regexp
 }
 
+// ProfileRisk classifies the operational scheduling risk level of a profile
+// for CLI inspection, doc generation, and future GUI views.
+type ProfileRisk string
+
+const (
+	RiskLow    ProfileRisk = "low"
+	RiskMedium ProfileRisk = "medium"
+	RiskHigh   ProfileRisk = "high"
+)
+
+// NormalizeProfileRisk validates and normalizes a profile risk string ("low", "medium", "high").
+func NormalizeProfileRisk(raw string) (ProfileRisk, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(RiskLow):
+		return RiskLow, nil
+	case string(RiskMedium):
+		return RiskMedium, nil
+	case string(RiskHigh):
+		return RiskHigh, nil
+	default:
+		return "", fmt.Errorf("unknown profile risk %q (expected low, medium, or high)", raw)
+	}
+}
+
+// ProfileMeta holds optional structured documentation metadata inside a profile,
+// serving as the SSOT for `unfaird inspect`, `unfaird profile show`, doc generation, and future UI.
+type ProfileMeta struct {
+	Summary  string      `json:"summary,omitempty"`
+	Why      string      `json:"why,omitempty"`
+	TestedOn []string    `json:"tested_on,omitempty"`
+	Caveats  []string    `json:"caveats,omitempty"`
+	Risk     ProfileRisk `json:"risk,omitempty"`
+}
+
+// IsEmpty reports whether no metadata fields are populated.
+func (m ProfileMeta) IsEmpty() bool {
+	return m.Summary == "" &&
+		m.Why == "" &&
+		len(m.TestedOn) == 0 &&
+		len(m.Caveats) == 0 &&
+		m.Risk == ""
+}
+
+// Clone returns a deep copy of ProfileMeta.
+func (m ProfileMeta) Clone() ProfileMeta {
+	cp := m
+	if len(m.TestedOn) > 0 {
+		cp.TestedOn = append([]string(nil), m.TestedOn...)
+	}
+	if len(m.Caveats) > 0 {
+		cp.Caveats = append([]string(nil), m.Caveats...)
+	}
+	return cp
+}
+
 // Profile is a modular application rule assembled from builtin defaults ->
 // profiles/defaults/<name>.hjson -> profiles/user/<name>.hjson.
 type Profile struct {
-	Name          string            `json:"name"`
-	Description   string            `json:"description,omitempty"`
-	SourceFile    string            `json:"source_file,omitempty"`
-	DefaultFile   string            `json:"default_file,omitempty"`
-	UserFile      string            `json:"user_file,omitempty"`
-	Enabled       *bool             `json:"enabled,omitempty"`
-	PriorityOrder int               `json:"priority_order,omitempty"`
-	Tags          []string          `json:"tags,omitempty"`
-	WorkerMode    WorkerMode        `json:"worker_mode,omitempty"`
-	DebounceMS    int               `json:"debounce_ms,omitempty"`
-	ResyncMS      int               `json:"resync_ms,omitempty"`
-	RTDelayMS     int               `json:"rt_delay_ms,omitempty"`
-	AnanicySync   *bool             `json:"ananicy_sync,omitempty"`
-	AnanicyNames  []string          `json:"ananicy_names,omitempty"`
+	Name             string            `json:"name"`
+	Description      string            `json:"description,omitempty"`
+	Meta             ProfileMeta       `json:"meta,omitempty"`
+	SourceFile       string            `json:"source_file,omitempty"`
+	DefaultFile      string            `json:"default_file,omitempty"`
+	UserFile         string            `json:"user_file,omitempty"`
+	Enabled          *bool             `json:"enabled,omitempty"`
+	PriorityOrder    int               `json:"priority_order,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	WorkerMode       WorkerMode        `json:"worker_mode,omitempty"`
+	DebounceMS       int               `json:"debounce_ms,omitempty"`
+	ResyncMS         int               `json:"resync_ms,omitempty"`
+	RTDelayMS        int               `json:"rt_delay_ms,omitempty"`
+	AnanicySync      *bool             `json:"ananicy_sync,omitempty"`
+	AnanicyNames     []string          `json:"ananicy_names,omitempty"`
 	Match            MatchSpec         `json:"match"`
 	General          Policy            `json:"general"`
 	PowerPlans       PowerPlansConfig  `json:"power_plans,omitempty"`
@@ -840,13 +896,14 @@ func (p *Profile) AnanicySyncEnabled() bool {
 
 // ProfileSummary describes a discovered profile across defaults/ and user/ directories.
 type ProfileSummary struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Enabled     bool   `json:"enabled"`
-	HasDefault  bool   `json:"has_default"`
-	HasUser     bool   `json:"has_user"`
-	DefaultFile string `json:"default_file,omitempty"`
-	UserFile    string `json:"user_file,omitempty"`
+	Name        string      `json:"name"`
+	Description string      `json:"description,omitempty"`
+	Risk        ProfileRisk `json:"risk,omitempty"`
+	Enabled     bool        `json:"enabled"`
+	HasDefault  bool        `json:"has_default"`
+	HasUser     bool        `json:"has_user"`
+	DefaultFile string      `json:"default_file,omitempty"`
+	UserFile    string      `json:"user_file,omitempty"`
 }
 
 // GlobalConfig represents the root config.hjson along with all active (enabled) profiles.

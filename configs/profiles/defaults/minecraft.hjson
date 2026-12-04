@@ -5,6 +5,17 @@
 {
   name: "minecraft"
   description: "Minecraft (JVM) — elevated nice without RT or core pinning"
+  meta: {
+    summary: "Elevates Minecraft JVM processes to SCHED_OTHER nice -15 across all cores without RT or core pinning."
+    why: "Heterogeneous JVM chunk, rendering, and GC threads scale better under scx_lavd/EEVDF across all cores than under RT pinning; elevated nice still protects frames from background apps."
+    tested_on: [
+      "ASUS Vivobook S 16 (Core 5 210H, CachyOS, scx_lavd)"
+    ]
+    caveats: [
+      "Matches java processes whose cmdline contains minecraft/lwjgl/prismlauncher; skips gradle, maven, and javac."
+    ]
+    risk: "low"
+  }
   priority_order: 60
   tags: ["game"]
   worker_mode: "rolling"

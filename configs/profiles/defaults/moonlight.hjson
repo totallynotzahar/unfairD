@@ -3,6 +3,14 @@
 {
   name: "moonlight"
   description: "Moonlight game streaming client"
+  meta: {
+    summary: "Elevates Moonlight client threads to SCHED_OTHER nice -15 across all cores (nice -5 in power-saver) for smooth decode and input forwarding."
+    why: "Prioritizes video decode and input handling over browsers and background tasks without requiring RT privileges."
+    caveats: [
+      "Uses SCHED_OTHER only; no compositor RT boost is triggered."
+    ]
+    risk: "low"
+  }
   priority_order: 70
   tags: ["streaming"]
   worker_mode: "rolling"

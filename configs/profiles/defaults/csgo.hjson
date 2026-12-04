@@ -21,6 +21,18 @@
 {
   name: "csgo"
   description: "CS:GO (native Linux Source 1) — hybrid GL RT (gdrv0 FF 1) + OTHER -20 + XWayland boost"
+  meta: {
+    summary: "Promotes only Mesa OpenGL submission (gdrv0) to FIFO 1 while keeping Source 1 gameplay threads in SCHED_OTHER nice -20 across all cores and shaders/background at nice 0."
+    why: "Avoids Source 1 libtier0_client.so RT contention and narrow-mask MatQueue preemption while still triggering compositor/XWayland boost above the nice -20 game."
+    tested_on: [
+      "ASUS Vivobook S 16 (Core 5 210H, CachyOS, scx_lavd, KDE Plasma XWayland)"
+    ]
+    caveats: [
+      "Targets native Linux csgo_linux64 (Source 1), not CS2 (cs2)."
+      "Do not wrap with gamemoderun (conflicts with affinity and revert)."
+    ]
+    risk: "medium"
+  }
   priority_order: 100
   tags: ["game", "rt_sensitive"]
   worker_mode: "rolling"

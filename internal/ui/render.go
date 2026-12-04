@@ -13,6 +13,7 @@ import (
 
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/dispatcher"
+	"github.com/totallynotzahar/unfairD/internal/doctor"
 	"github.com/totallynotzahar/unfairD/internal/enforcer"
 	"github.com/totallynotzahar/unfairD/internal/topology"
 )
@@ -229,7 +230,22 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 	s := newStyler(opts)
 
 	title := fmt.Sprintf("unfairD %s  •  LIVE STATUS", version)
+	if st.Paused {
+		title = fmt.Sprintf("unfairD %s  •  PAUSED", version)
+	}
 	s.boxTop(w, title)
+
+	if st.Paused {
+		since := ""
+		if st.PausedSince != nil && !st.PausedSince.IsZero() {
+			since = " since " + st.PausedSince.Local().Format("15:04:05")
+		}
+		s.boxLine(w, fmt.Sprintf("%-14s %s %s",
+			s.dim("State:"),
+			s.paint(ansiBold+ansiBYellow, "⏸ PAUSED"+since),
+			s.dim("(tweaks reverted; run `unfaird resume`)"),
+		))
+	}
 
 	powerStr := s.powerBadge(st.PowerProfile, st.PowerProfilesEnabled)
 	s.boxLine(w, fmt.Sprintf("%-14s %s    %s %s",
@@ -273,7 +289,11 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 	// Managed processes panel
 	s.boxTop(w, fmt.Sprintf("MANAGED PROCESSES (%d)", len(st.Managed)))
 	if len(st.Managed) == 0 {
-		s.boxLine(w, s.dim("No matched processes currently running. Waiting on Netlink CN_IDX_PROC (0% polling)..."))
+		if st.Paused {
+			s.boxLine(w, s.yellow("Daemon is paused — all managed scheduling tweaks have been reverted."))
+		} else {
+			s.boxLine(w, s.dim("No matched processes currently running. Waiting on Netlink CN_IDX_PROC (0% polling)..."))
+		}
 	} else {
 		for idx, proc := range st.Managed {
 			if idx > 0 {
@@ -360,11 +380,18 @@ func formatGroupKindBadge(s styler, kind string) string {
 func RenderInspect(w io.Writer, res dispatcher.InspectResult, opts Options) {
 	s := newStyler(opts)
 
-	s.boxTop(w, fmt.Sprintf("PROCESS INSPECTION  •  PID %d", res.PID))
+	title := fmt.Sprintf("PROCESS INSPECTION  •  PID %d", res.PID)
+	if res.Paused {
+		title += "  •  DAEMON PAUSED"
+	}
+	s.boxTop(w, title)
 	s.boxLine(w, fmt.Sprintf("%-12s %s   %s %s",
 		s.dim("Comm:"), s.bold(res.Identity.Comm),
 		s.dim("Matched:"), formatBoolBadge(s, res.Matched),
 	))
+	if res.Paused {
+		s.boxLine(w, s.yellow("Daemon is paused — resolved contract below shows what will apply on `unfaird resume`."))
+	}
 	if res.Identity.Exe != "" {
 		s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Exe:"), truncate(res.Identity.Exe, s.width-18)))
 	}
@@ -394,6 +421,10 @@ func RenderInspect(w io.Writer, res dispatcher.InspectResult, opts Options) {
 		))
 	}
 	s.boxBottom(w)
+
+	if res.ProfileMeta != nil && !res.ProfileMeta.IsEmpty() {
+		renderProfileMetaBox(w, *res.ProfileMeta, s)
+	}
 
 	// Trace box
 	if res.Contract != nil && len(res.Contract.Trace) > 0 {
@@ -611,8 +642,9 @@ func RenderProfileList(w io.Writer, cfgPath string, activeCount int, profiles []
 		} else if p.HasUser {
 			src = s.yellow("user        ")
 		}
-		desc := truncate(p.Description, s.width-48)
-		s.boxLine(w, fmt.Sprintf("%-14s %s  %s  %s", s.bold(truncate(p.Name, 14)), state, src, desc))
+		riskStr := formatRiskPadded(s, p.Risk)
+		desc := truncate(p.Description, s.width-56)
+		s.boxLine(w, fmt.Sprintf("%-12s %s  %s  %s  %s", s.bold(truncate(p.Name, 12)), state, src, riskStr, desc))
 	}
 	s.boxBottom(w)
 
@@ -642,6 +674,10 @@ func RenderProfileShow(w io.Writer, prof *config.Profile, opts Options) {
 	s.boxLine(w, fmt.Sprintf("  %-12s %s", s.dim("balanced:"), formatPlanPatch(s, prof.PowerPlans.Balanced)))
 	s.boxLine(w, fmt.Sprintf("  %-12s %s", s.dim("performance:"), formatPlanPatch(s, prof.PowerPlans.Performance)))
 	s.boxBottom(w)
+
+	if !prof.Meta.IsEmpty() {
+		renderProfileMetaBox(w, prof.Meta, s)
+	}
 
 	if len(prof.ThreadRules) > 0 {
 		s.boxTop(w, fmt.Sprintf("THREAD RULES (%d)", len(prof.ThreadRules)))
@@ -750,6 +786,199 @@ func RenderTopology(w io.Writer, topo *topology.Topology, opts Options) {
 		s.boxLine(w, fmt.Sprintf("%-16s %s", s.dim(fmt.Sprintf("l3_domain[%d]", i)), topology.FormatCPUList(dom)))
 	}
 	s.boxBottom(w)
+}
+
+// RenderDoctor renders the read-only environment diagnostic report (`unfaird doctor`).
+func RenderDoctor(w io.Writer, rep doctor.Report, opts Options) {
+	s := newStyler(opts)
+
+	title := fmt.Sprintf("unfairD %s  •  DOCTOR (READ-ONLY)", rep.Version)
+	s.boxTop(w, title)
+	s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Config:"), truncate(rep.ConfigPath, s.width-18)))
+	s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Socket:"), truncate(rep.SocketPath, s.width-18)))
+	s.boxSep(w)
+
+	for _, c := range rep.Checks {
+		badge := formatDoctorBadge(s, c.Status)
+		maxSummary := s.width - 36
+		if maxSummary < 24 {
+			maxSummary = 24
+		}
+		lines := wrapText(c.Summary, maxSummary)
+		first := ""
+		if len(lines) > 0 {
+			first = lines[0]
+		}
+		s.boxLine(w, fmt.Sprintf("%s %-23s %s", badge, s.bold(truncate(c.Name, 23)), first))
+		for _, cont := range lines[1:] {
+			s.boxLine(w, strings.Repeat(" ", 31)+cont)
+		}
+		if c.Detail != "" {
+			for i, dline := range wrapText(c.Detail, s.width-16) {
+				if i == 0 {
+					s.boxLine(w, "  "+s.dim("detail: ")+dline)
+				} else {
+					s.boxLine(w, strings.Repeat(" ", 10)+dline)
+				}
+			}
+		}
+		if c.Hint != "" {
+			for i, hline := range wrapText(c.Hint, s.width-14) {
+				if i == 0 {
+					s.boxLine(w, "  "+s.yellow("hint: ")+hline)
+				} else {
+					s.boxLine(w, strings.Repeat(" ", 8)+hline)
+				}
+			}
+		}
+	}
+
+	s.boxSep(w)
+	overall := formatDoctorBadge(s, rep.Summary.Overall)
+	s.boxLine(w, fmt.Sprintf("Overall: %s   %s %d   %s %d   %s %d   %s %d",
+		overall,
+		s.green("ok:"), rep.Summary.OK,
+		s.cyan("info:"), rep.Summary.Info,
+		s.yellow("warn:"), rep.Summary.Warn,
+		s.red("fail:"), rep.Summary.Fail,
+	))
+	s.boxBottom(w)
+}
+
+func formatDoctorBadge(s styler, sev doctor.Severity) string {
+	switch sev {
+	case doctor.StatusOK:
+		return s.paint(ansiBold+ansiBGreen, "[OK]  ")
+	case doctor.StatusInfo:
+		return s.paint(ansiBold+ansiBCyan, "[INFO]")
+	case doctor.StatusWarn:
+		return s.paint(ansiBold+ansiBYellow, "[WARN]")
+	case doctor.StatusFail:
+		return s.paint(ansiBold+ansiBRed, "[FAIL]")
+	default:
+		return "[----]"
+	}
+}
+
+func formatRiskBadge(s styler, r config.ProfileRisk) string {
+	switch r {
+	case config.RiskLow:
+		return s.green("low")
+	case config.RiskMedium:
+		return s.yellow("medium")
+	case config.RiskHigh:
+		return s.paint(ansiBold+ansiBRed, "high")
+	default:
+		return s.dim("-")
+	}
+}
+
+func formatRiskPadded(s styler, r config.ProfileRisk) string {
+	switch r {
+	case config.RiskLow:
+		return s.green("low   ")
+	case config.RiskMedium:
+		return s.yellow("medium")
+	case config.RiskHigh:
+		return s.paint(ansiBold+ansiBRed, "high  ")
+	default:
+		return s.dim("-     ")
+	}
+}
+
+func renderProfileMetaBox(w io.Writer, meta config.ProfileMeta, s styler) {
+	s.boxTop(w, "PROFILE METADATA")
+	maxVal := s.width - 18
+	if maxVal < 32 {
+		maxVal = 32
+	}
+	if meta.Risk != "" {
+		s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Risk:"), formatRiskBadge(s, meta.Risk)))
+	}
+	if meta.Summary != "" {
+		for i, line := range wrapText(meta.Summary, maxVal) {
+			if i == 0 {
+				s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Summary:"), line))
+			} else {
+				s.boxLine(w, strings.Repeat(" ", 13)+line)
+			}
+		}
+	}
+	if meta.Why != "" {
+		for i, line := range wrapText(meta.Why, maxVal) {
+			if i == 0 {
+				s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Why:"), line))
+			} else {
+				s.boxLine(w, strings.Repeat(" ", 13)+line)
+			}
+		}
+	}
+	if len(meta.TestedOn) > 0 {
+		for i, item := range meta.TestedOn {
+			for j, line := range wrapText(item, maxVal-2) {
+				if i == 0 && j == 0 {
+					s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Tested on:"), "• "+line))
+				} else if j == 0 {
+					s.boxLine(w, strings.Repeat(" ", 13)+"• "+line)
+				} else {
+					s.boxLine(w, strings.Repeat(" ", 15)+line)
+				}
+			}
+		}
+	}
+	if len(meta.Caveats) > 0 {
+		for i, item := range meta.Caveats {
+			for j, line := range wrapText(item, maxVal-2) {
+				if i == 0 && j == 0 {
+					s.boxLine(w, fmt.Sprintf("%-12s %s", s.dim("Caveats:"), s.yellow("• ")+line))
+				} else if j == 0 {
+					s.boxLine(w, strings.Repeat(" ", 13)+s.yellow("• ")+line)
+				} else {
+					s.boxLine(w, strings.Repeat(" ", 15)+line)
+				}
+			}
+		}
+	}
+	s.boxBottom(w)
+}
+
+func wrapText(text string, maxWidth int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	if maxWidth <= 10 || utf8.RuneCountInString(text) <= maxWidth {
+		return []string{text}
+	}
+	words := strings.Fields(text)
+	var lines []string
+	cur := ""
+	for _, word := range words {
+		if cur == "" {
+			if utf8.RuneCountInString(word) > maxWidth {
+				lines = append(lines, truncate(word, maxWidth))
+			} else {
+				cur = word
+			}
+			continue
+		}
+		cand := cur + " " + word
+		if utf8.RuneCountInString(cand) <= maxWidth {
+			cur = cand
+		} else {
+			lines = append(lines, cur)
+			if utf8.RuneCountInString(word) > maxWidth {
+				lines = append(lines, truncate(word, maxWidth))
+				cur = ""
+			} else {
+				cur = word
+			}
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
 }
 
 func renderWarningsBox(w io.Writer, warnings []config.ConfigWarning, s styler) {

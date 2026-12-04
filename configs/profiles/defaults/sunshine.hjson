@@ -7,6 +7,15 @@
 {
   name: "sunshine"
   description: "Sunshine game streaming host"
+  meta: {
+    summary: "Runs Sunshine at FIFO 3 across all cores in performance (OTHER -20 in balanced) so capture and encoding never starve behind RT games."
+    why: "Keeps the streaming host strictly above RT games (e.g. osu! FIFO 2/1) while the graphical compositor stays +2 steps higher (RR 5)."
+    caveats: [
+      "Keep compositor.enabled=true so the compositor remains above FIFO 3."
+      "Not yet field-benchmarked on dedicated streaming hardware."
+    ]
+    risk: "medium"
+  }
   priority_order: 110
   tags: ["streaming", "rt_sensitive"]
   worker_mode: "rolling"

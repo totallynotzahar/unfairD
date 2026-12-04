@@ -61,10 +61,11 @@ func Load(configPath string) (*GlobalConfig, error) {
 		defFile := defaultFiles[name]
 		usrFile := userFiles[name]
 		_, isEnabled := enabledSet[name]
-		desc := peekProfileDescription(defFile, usrFile)
+		desc, risk := peekProfileOverview(defFile, usrFile)
 		cfg.AvailableProfiles = append(cfg.AvailableProfiles, ProfileSummary{
 			Name:        name,
 			Description: desc,
+			Risk:        risk,
 			Enabled:     isEnabled,
 			HasDefault:  defFile != "",
 			HasUser:     usrFile != "",
@@ -453,8 +454,10 @@ func collectProfileNames(a, b map[string]string) []string {
 	return names
 }
 
-func peekProfileDescription(defFile, usrFile string) string {
+func peekProfileOverview(defFile, usrFile string) (string, ProfileRisk) {
 	desc := ""
+	metaSummary := ""
+	var risk ProfileRisk
 	for _, f := range []string{defFile, usrFile} {
 		if f == "" {
 			continue
@@ -472,8 +475,27 @@ func peekProfileDescription(defFile, usrFile string) string {
 				desc = strings.TrimSpace(s)
 			}
 		}
+		if mv, ok := m["meta"]; ok && !isDefaultSentinel(mv) {
+			if mm, ok := mv.(map[string]any); ok {
+				if sv, ok := mm["summary"]; ok && !isDefaultSentinel(sv) {
+					if s, ok := sv.(string); ok && strings.TrimSpace(s) != "" {
+						metaSummary = strings.TrimSpace(s)
+					}
+				}
+				if rv, ok := mm["risk"]; ok && !isDefaultSentinel(rv) {
+					if s, ok := rv.(string); ok {
+						if norm, err := NormalizeProfileRisk(s); err == nil {
+							risk = norm
+						}
+					}
+				}
+			}
+		}
 	}
-	return desc
+	if desc == "" {
+		desc = metaSummary
+	}
+	return desc, risk
 }
 
 func newBuiltinProfile(name string) *Profile {
@@ -657,6 +679,14 @@ func applyProfileLayer(prof *Profile, m map[string]any, source string, warnings 
 		}
 	}
 
+	if v, ok := m["meta"]; ok && !isDefaultSentinel(v) {
+		if mm, ok := v.(map[string]any); ok {
+			applyMetaMap(&prof.Meta, mm, prof, source, warnings)
+		} else {
+			addFallback("meta", v, "previous meta", "expected object for meta; keeping previous meta")
+		}
+	}
+
 	if v, ok := m["enabled"]; ok && !isDefaultSentinel(v) {
 		if b, ok := v.(bool); ok {
 			prof.Enabled = boolPtr(b)
@@ -804,6 +834,72 @@ func applyProfileLayer(prof *Profile, m map[string]any, source string, warnings 
 			prof.FieldSources["overrides"] = source
 		} else {
 			addFallback("overrides", v, "default overrides", fmt.Sprintf("invalid overrides (%v); keeping default overrides", err))
+		}
+	}
+}
+
+func applyMetaMap(dst *ProfileMeta, mm map[string]any, prof *Profile, source string, warnings *[]ConfigWarning) {
+	scope := "profile:" + prof.Name
+	warnField := func(sub string, raw any, fallback, msg string) {
+		field := "meta." + sub
+		prof.FieldSources[field] = "fallback"
+		*warnings = append(*warnings, ConfigWarning{
+			Code:     WarnInvalidValueFallback,
+			Scope:    scope,
+			Field:    field,
+			RawValue: fmt.Sprintf("%v", raw),
+			Fallback: fallback,
+			Message:  msg,
+		})
+	}
+
+	if v, ok := mm["summary"]; ok && !isDefaultSentinel(v) {
+		if s, ok := v.(string); ok {
+			dst.Summary = strings.TrimSpace(s)
+			prof.FieldSources["meta.summary"] = source
+		} else {
+			warnField("summary", v, dst.Summary, fmt.Sprintf("meta.summary must be a string, got %v; keeping %q", v, dst.Summary))
+		}
+	}
+
+	if v, ok := mm["why"]; ok && !isDefaultSentinel(v) {
+		if s, ok := v.(string); ok {
+			dst.Why = strings.TrimSpace(s)
+			prof.FieldSources["meta.why"] = source
+		} else {
+			warnField("why", v, dst.Why, fmt.Sprintf("meta.why must be a string, got %v; keeping %q", v, dst.Why))
+		}
+	}
+
+	if v, ok := mm["tested_on"]; ok && !isDefaultSentinel(v) {
+		if list, err := asStringSlice(v); err == nil {
+			dst.TestedOn = list
+			prof.FieldSources["meta.tested_on"] = source
+		} else {
+			warnField("tested_on", v, fmt.Sprintf("%v", dst.TestedOn), fmt.Sprintf("invalid meta.tested_on (%v); keeping %v", err, dst.TestedOn))
+		}
+	}
+
+	if v, ok := mm["caveats"]; ok && !isDefaultSentinel(v) {
+		if list, err := asStringSlice(v); err == nil {
+			dst.Caveats = list
+			prof.FieldSources["meta.caveats"] = source
+		} else {
+			warnField("caveats", v, fmt.Sprintf("%v", dst.Caveats), fmt.Sprintf("invalid meta.caveats (%v); keeping %v", err, dst.Caveats))
+		}
+	}
+
+	if v, ok := mm["risk"]; ok && !isDefaultSentinel(v) {
+		if s, ok := v.(string); ok {
+			norm, err := NormalizeProfileRisk(s)
+			if err == nil {
+				dst.Risk = norm
+				prof.FieldSources["meta.risk"] = source
+			} else {
+				warnField("risk", v, string(dst.Risk), fmt.Sprintf("%v; keeping %q", err, dst.Risk))
+			}
+		} else {
+			warnField("risk", v, string(dst.Risk), fmt.Sprintf("meta.risk must be low, medium, or high, got %v; keeping %q", v, dst.Risk))
 		}
 	}
 }

@@ -679,3 +679,100 @@ func TestModel2A_ThreadRulesOverlayPowerPlansAndRTWarnings(t *testing.T) {
 		t.Fatalf("manual override must clear RT thread_rules, got %+v", cManual)
 	}
 }
+
+func TestProfileMeta_MergeInheritanceAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	defDir := filepath.Join(dir, "profiles", "defaults")
+	usrDir := filepath.Join(dir, "profiles", "user")
+	if err := os.MkdirAll(defDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(usrDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile(filepath.Join(dir, "config.hjson"), `{
+		enabled_profiles: ["demo"]
+	}`)
+
+	writeFile(filepath.Join(defDir, "demo.hjson"), `{
+		name: "demo"
+		match: { comm_regex: "^demo$" }
+		meta: {
+			summary: "Default summary"
+			why: "Default rationale"
+			tested_on: ["Host A"]
+			caveats: ["Caveat 1"]
+			risk: "medium"
+		}
+		general: { scheduler: "OTHER", nice: -10, affinity: "all" }
+	}`)
+
+	// User overrides summary, inherits why via "default", and supplies invalid risk & tested_on (graceful fallback).
+	writeFile(filepath.Join(usrDir, "demo.hjson"), `{
+		meta: {
+			summary: "Custom user summary"
+			why: "default"
+			tested_on: "not-an-array"
+			caveats: ["Custom caveat"]
+			risk: "extreme"
+		}
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Profiles) != 1 {
+		t.Fatalf("expected 1 profile, got %d", len(cfg.Profiles))
+	}
+	p := cfg.Profiles[0]
+
+	if p.Meta.Summary != "Custom user summary" {
+		t.Fatalf("meta.summary = %q, want %q", p.Meta.Summary, "Custom user summary")
+	}
+	if p.Meta.Why != "Default rationale" {
+		t.Fatalf("meta.why = %q, want inherited %q", p.Meta.Why, "Default rationale")
+	}
+	if len(p.Meta.TestedOn) != 1 || p.Meta.TestedOn[0] != "Host A" {
+		t.Fatalf("meta.tested_on = %v, want fallback [Host A]", p.Meta.TestedOn)
+	}
+	if len(p.Meta.Caveats) != 1 || p.Meta.Caveats[0] != "Custom caveat" {
+		t.Fatalf("meta.caveats = %v, want [Custom caveat]", p.Meta.Caveats)
+	}
+	if p.Meta.Risk != RiskMedium {
+		t.Fatalf("meta.risk = %q, want fallback %q", p.Meta.Risk, RiskMedium)
+	}
+	if p.FieldSources["meta.summary"] != "user" || p.FieldSources["meta.why"] != "default" || p.FieldSources["meta.risk"] != "fallback" {
+		t.Fatalf("unexpected meta FieldSources: %+v", p.FieldSources)
+	}
+
+	var fallbackFields []string
+	for _, w := range cfg.Warnings {
+		if w.Code == WarnInvalidValueFallback {
+			fallbackFields = append(fallbackFields, w.Field)
+		}
+	}
+	if len(fallbackFields) != 2 {
+		t.Fatalf("expected 2 invalid_value_fallback warnings for meta.tested_on & meta.risk, got %v (all=%+v)", fallbackFields, cfg.Warnings)
+	}
+
+	// ProfileSummary falls back Description to meta.summary when description is omitted and preserves Risk.
+	if len(cfg.AvailableProfiles) != 1 {
+		t.Fatalf("expected 1 AvailableProfile, got %d", len(cfg.AvailableProfiles))
+	}
+	sum := cfg.AvailableProfiles[0]
+	if sum.Description != "Custom user summary" {
+		t.Fatalf("summary.Description = %q, want %q", sum.Description, "Custom user summary")
+	}
+	if sum.Risk != RiskMedium {
+		t.Fatalf("summary.Risk = %q, want %q", sum.Risk, RiskMedium)
+	}
+}

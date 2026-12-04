@@ -41,6 +41,8 @@ type Options struct {
 
 // DaemonStatus is a structured runtime snapshot exposed to CLI/IPC (`unfaird status`).
 type DaemonStatus struct {
+	Paused               bool                   `json:"paused"`
+	PausedSince          *time.Time             `json:"paused_since,omitempty"`
 	PowerProfile         string                 `json:"power_profile"`
 	PowerProfilesEnabled bool                   `json:"power_profiles_enabled"`
 	CompositorStack      string                 `json:"compositor_stack"`
@@ -51,12 +53,24 @@ type DaemonStatus struct {
 	Warnings             []config.ConfigWarning `json:"warnings,omitempty"`
 }
 
+// PauseResult summarizes a live daemon pause or resume transition (`unfaird pause` / `unfaird resume`).
+type PauseResult struct {
+	Paused            bool       `json:"paused"`
+	AlreadyInState    bool       `json:"already_in_state,omitempty"`
+	PausedSince       *time.Time `json:"paused_since,omitempty"`
+	RevertedProcesses int        `json:"reverted_processes,omitempty"`
+	ManagedProcesses  int        `json:"managed_processes,omitempty"`
+	CompositorBoosted bool       `json:"compositor_boosted"`
+}
+
 // InspectResult describes how unfaird classifies and resolves a specific PID (`unfaird inspect`).
 type InspectResult struct {
 	PID         int                         `json:"pid"`
+	Paused      bool                        `json:"paused,omitempty"`
 	Identity    config.ProcessIdentity      `json:"identity"`
 	Matched     bool                        `json:"matched"`
 	ProfileName string                      `json:"profile_name,omitempty"`
+	ProfileMeta *config.ProfileMeta         `json:"profile_meta,omitempty"`
 	Managed     bool                        `json:"managed"`
 	Contract    *config.Contract            `json:"contract,omitempty"`
 	Worker      *worker.Status              `json:"worker,omitempty"`
@@ -121,6 +135,8 @@ type Dispatcher struct {
 	selfPID         int
 	shutdownTimeout time.Duration
 
+	paused          bool
+	pausedAt        time.Time
 	powerProfile    string
 	compositorStack compositor.StackKind
 	managed         map[int]*managedProc
@@ -258,7 +274,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			if prof != "" && prof != d.powerProfile {
 				prev := d.powerProfile
 				d.powerProfile = prof
-				if d.cfg.Sensors.PowerProfiles.IsEnabled() {
+				if d.paused {
+					d.logger.Debug("dispatcher: power profile changed while paused (deferring reconcile until resume)", "from", prev, "to", prof)
+				} else if d.cfg.Sensors.PowerProfiles.IsEnabled() {
 					d.logger.Info("dispatcher: power profile changed", "from", prev, "to", prof)
 					d.reconcile(ctx)
 				} else {
@@ -308,8 +326,103 @@ func (d *Dispatcher) InspectWithThreads(ctx context.Context, pid int, includeThr
 	return out.res, out.err
 }
 
+// Pause cleanly reverts all managed processes (SCHED_OTHER nice=0, affinity: all,
+// original RLIMIT_RTTIME, restored overridden native threads while leaving untouched
+// protected threads intact), stops all workers, restores the compositor from snapshot,
+// and halts scheduling enforcement until Resume is called — without stopping the service.
+func (d *Dispatcher) Pause(ctx context.Context) (PauseResult, error) {
+	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
+		return d.pauseLocked(loopCtx)
+	})
+	if err != nil {
+		return PauseResult{}, err
+	}
+	return raw.(PauseResult), nil
+}
+
+// Resume exits paused state, refreshes power profile state, performs a full /proc scan,
+// and reconciles all live workloads using strict compositor-first Hot-Swap ordering.
+func (d *Dispatcher) Resume(ctx context.Context) (PauseResult, error) {
+	type resumeResp struct {
+		res PauseResult
+		err error
+	}
+	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
+		r, e := d.resumeLocked(loopCtx)
+		return resumeResp{res: r, err: e}
+	})
+	if err != nil {
+		return PauseResult{}, err
+	}
+	out := raw.(resumeResp)
+	return out.res, out.err
+}
+
+func (d *Dispatcher) pauseLocked(ctx context.Context) PauseResult {
+	if d.paused {
+		var since *time.Time
+		if !d.pausedAt.IsZero() {
+			ts := d.pausedAt
+			since = &ts
+		}
+		return PauseResult{
+			Paused:            true,
+			AlreadyInState:    true,
+			PausedSince:       since,
+			CompositorBoosted: d.compositor.Status().Boosted,
+		}
+	}
+
+	d.paused = true
+	now := d.now()
+	d.pausedAt = now
+	reverted := d.revertAndStopAll(ctx, true)
+	d.logger.Info("dispatcher: paused; reverted all managed workloads and restored compositor",
+		"reverted_processes", reverted,
+	)
+
+	ts := now
+	return PauseResult{
+		Paused:            true,
+		PausedSince:       &ts,
+		RevertedProcesses: reverted,
+		ManagedProcesses:  0,
+		CompositorBoosted: d.compositor.Status().Boosted,
+	}
+}
+
+func (d *Dispatcher) resumeLocked(ctx context.Context) (PauseResult, error) {
+	if !d.paused {
+		return PauseResult{
+			Paused:            false,
+			AlreadyInState:    true,
+			ManagedProcesses:  len(d.managed),
+			CompositorBoosted: d.compositor.Status().Boosted,
+		}, nil
+	}
+
+	d.paused = false
+	d.pausedAt = time.Time{}
+	if d.cfg.Sensors.PowerProfiles.IsEnabled() && d.powerSource != nil {
+		if prof := d.powerSource.CurrentProfile(); prof != "" {
+			d.powerProfile = prof
+		}
+	}
+	err := d.fullResync(ctx)
+	d.logger.Info("dispatcher: resumed; reconciled live workloads",
+		"managed_processes", len(d.managed),
+		"compositor_boosted", d.compositor.Status().Boosted,
+	)
+	return PauseResult{
+		Paused:            false,
+		ManagedProcesses:  len(d.managed),
+		CompositorBoosted: d.compositor.Status().Boosted,
+	}, err
+}
+
 // Reload atomically replaces the active configuration, updates Enforcer & Compositor settings,
 // runs a full /proc resync, and reconciles all workers with strict Live Hot-Swap ordering.
+// When paused, the new configuration is staged without enforcing tweaks until Resume.
 func (d *Dispatcher) Reload(ctx context.Context, newCfg *config.GlobalConfig) error {
 	if newCfg == nil {
 		return errors.New("dispatcher: reload config is nil")
@@ -323,6 +436,10 @@ func (d *Dispatcher) Reload(ctx context.Context, newCfg *config.GlobalConfig) er
 			if prof := d.powerSource.CurrentProfile(); prof != "" {
 				d.powerProfile = prof
 			}
+		}
+		if d.paused {
+			d.logger.Info("dispatcher: configuration reloaded while paused (enforcement deferred until resume)")
+			return nil
 		}
 		return d.fullResync(loopCtx)
 	})
@@ -350,7 +467,7 @@ func (d *Dispatcher) CheckManualOverrideWarnings(ctx context.Context, target str
 }
 
 // SetManualOverride sets (or clears, when pol == nil) a manual policy override
-// for a profile name or "pid:<N>" target and reconciles immediately.
+// for a profile name or "pid:<N>" target and reconciles immediately (unless paused).
 func (d *Dispatcher) SetManualOverride(ctx context.Context, target string, pol *config.Policy) error {
 	_, err := d.doControl(ctx, func(loopCtx context.Context) any {
 		if pol == nil {
@@ -359,15 +476,20 @@ func (d *Dispatcher) SetManualOverride(ctx context.Context, target string, pol *
 			cp := *pol
 			d.manualOverrides[target] = &cp
 		}
-		d.reconcile(loopCtx)
+		if !d.paused {
+			d.reconcile(loopCtx)
+		}
 		return nil
 	})
 	return err
 }
 
-// TriggerResync requests an immediate full /proc scan and reconciliation.
+// TriggerResync requests an immediate full /proc scan and reconciliation (no-op while paused).
 func (d *Dispatcher) TriggerResync(ctx context.Context) error {
 	raw, err := d.doControl(ctx, func(loopCtx context.Context) any {
+		if d.paused {
+			return nil
+		}
 		return d.fullResync(loopCtx)
 	})
 	if err != nil {
@@ -505,6 +627,9 @@ func (d *Dispatcher) doControl(ctx context.Context, fn func(context.Context) any
 }
 
 func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) {
+	if d.paused {
+		return
+	}
 	switch ev.Kind {
 	case sensors.ProcEventFork:
 		// Notify worker for child_tgid non-blockingly so Netlink reading never stalls.
@@ -731,7 +856,7 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 			mp := d.toRemove[pid]
 			if mp.worker != nil {
 				if mp.applied && (mp.current.HasRT() || mp.current.HasPinnedAffinity() || d.enforcer.HasSavedNative(pid)) {
-					revert := safeRevertContract(mp.profile.Name)
+					revert := safeRevertContract(mp.profile.Name, mp.current.ProtectedThreads)
 					if err := mp.worker.UpdateContract(ctx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
 						d.logger.Warn("dispatcher: revert unmatched worker failed", "pid", pid, "error", err)
 					}
@@ -815,27 +940,67 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 func (d *Dispatcher) gracefulShutdown() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
 	defer cancel()
+	d.revertAndStopAll(shutdownCtx, false)
+}
 
-	// Cancel all pending RT warm-up timers first so none can fire during shutdown.
+// revertAndStopAll reverts managed workers, stops every worker goroutine, and restores
+// the compositor from snapshot strictly AFTER all workers have reverted and exited.
+// When revertAllApplied is true (used by Pause for clean A/B baseline), every applied
+// managed process — including non-RT nice tweaks — is reverted to SCHED_OTHER nice=0
+// and affinity: all while keeping untouched protected_threads intact.
+func (d *Dispatcher) revertAndStopAll(ctx context.Context, revertAllApplied bool) int {
+	// Cancel all pending RT warm-up timers first so none can fire during teardown.
 	for pid, t := range d.warmupTimers {
 		t.Stop()
 		delete(d.warmupTimers, pid)
 	}
 
 	pids := d.sortedManagedPIDs()
+	reverted := 0
 
-	// Step 1: Synchronous RT/affinity/native revert with ack barrier for every affected worker.
+	// Step 1: Synchronous revert with ack barrier for every affected worker.
 	for _, pid := range pids {
 		mp := d.managed[pid]
 		if mp.worker == nil || !mp.applied {
 			continue
 		}
-		if mp.current.HasRT() || mp.current.HasPinnedAffinity() || d.enforcer.HasSavedNative(pid) {
-			revert := safeRevertContract(mp.profile.Name)
-			if err := mp.worker.UpdateContract(shutdownCtx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
-				d.logger.Warn("dispatcher: shutdown revert failed", "pid", pid, "error", err)
+		needsRevert := revertAllApplied ||
+			mp.current.HasRT() ||
+			mp.current.HasPinnedAffinity() ||
+			d.enforcer.HasSavedNative(pid)
+		if needsRevert {
+			revert := safeRevertContract(mp.profile.Name, mp.current.ProtectedThreads)
+			if err := mp.worker.UpdateContract(ctx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
+				d.logger.Warn("dispatcher: revert worker failed", "pid", pid, "error", err)
 			}
 			mp.current = revert
+			reverted++
+		}
+	}
+
+	// Also revert any pending unmatched workers waiting in toRemove.
+	if len(d.toRemove) > 0 {
+		remPIDs := make([]int, 0, len(d.toRemove))
+		for pid := range d.toRemove {
+			remPIDs = append(remPIDs, pid)
+		}
+		slices.Sort(remPIDs)
+		for _, pid := range remPIDs {
+			mp := d.toRemove[pid]
+			if mp.worker == nil || !mp.applied {
+				continue
+			}
+			needsRevert := revertAllApplied ||
+				mp.current.HasRT() ||
+				mp.current.HasPinnedAffinity() ||
+				d.enforcer.HasSavedNative(pid)
+			if needsRevert {
+				revert := safeRevertContract(mp.profile.Name, mp.current.ProtectedThreads)
+				if err := mp.worker.UpdateContract(ctx, revert); err != nil && !errors.Is(err, worker.ErrWorkerStopped) {
+					d.logger.Warn("dispatcher: revert unmatched worker failed", "pid", pid, "error", err)
+				}
+				reverted++
+			}
 		}
 	}
 
@@ -858,8 +1023,9 @@ func (d *Dispatcher) gracefulShutdown() {
 
 	// Step 3: Restore compositor threads strictly AFTER all RT workers have reverted and stopped.
 	if err := d.compositor.Restore(); err != nil {
-		d.logger.Warn("dispatcher: shutdown compositor Restore failed", "error", err)
+		d.logger.Warn("dispatcher: compositor Restore failed", "error", err)
 	}
+	return reverted
 }
 
 func (d *Dispatcher) buildStatus() DaemonStatus {
@@ -881,7 +1047,14 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 	if !powerEnabled {
 		effectivePower = "disabled"
 	}
+	var pausedSince *time.Time
+	if d.paused && !d.pausedAt.IsZero() {
+		ts := d.pausedAt
+		pausedSince = &ts
+	}
 	return DaemonStatus{
+		Paused:               d.paused,
+		PausedSince:          pausedSince,
 		PowerProfile:         effectivePower,
 		PowerProfilesEnabled: powerEnabled,
 		CompositorStack:      string(d.compositorStack),
@@ -905,11 +1078,18 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 			}
 			ws = &st
 		}
+		var metaPtr *config.ProfileMeta
+		if !mp.profile.Meta.IsEmpty() {
+			cp := mp.profile.Meta.Clone()
+			metaPtr = &cp
+		}
 		res := InspectResult{
 			PID:         pid,
+			Paused:      d.paused,
 			Identity:    mp.identity,
 			Matched:     true,
 			ProfileName: mp.profile.Name,
+			ProfileMeta: metaPtr,
 			Managed:     true,
 			Contract:    &c,
 			Worker:      ws,
@@ -932,6 +1112,7 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 	if prof == nil {
 		return InspectResult{
 			PID:      pid,
+			Paused:   d.paused,
 			Identity: id,
 			Matched:  false,
 			Managed:  false,
@@ -946,11 +1127,18 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 		ManualOverride:  d.manualOverrideFor(pid, prof.Name),
 	}
 	c := config.Resolve(d.cfg, prof, env)
+	var metaPtr *config.ProfileMeta
+	if !prof.Meta.IsEmpty() {
+		cp := prof.Meta.Clone()
+		metaPtr = &cp
+	}
 	res := InspectResult{
 		PID:         pid,
+		Paused:      d.paused,
 		Identity:    id,
 		Matched:     true,
 		ProfileName: prof.Name,
+		ProfileMeta: metaPtr,
 		Managed:     false,
 		Contract:    &c,
 		Warnings:    warns,
@@ -1005,15 +1193,28 @@ func (d *Dispatcher) manualOverrideFor(pid int, profileName string) *config.Poli
 	return nil
 }
 
-func safeRevertContract(profileName string) config.Contract {
+func safeRevertContract(profileName string, protected []config.ThreadRule) config.Contract {
+	prot := make([]config.ThreadRule, 0, len(protected))
+	for _, r := range protected {
+		cp := r.Clone()
+		cp.Action = config.ThreadActionProtect
+		cp.General = nil
+		cp.Policy = nil
+		cp.PowerPlans = config.PowerPlansConfig{}
+		prot = append(prot, cp)
+	}
+	if len(prot) == 0 {
+		prot = config.DefaultProtectedThreads()
+	}
 	return config.Contract{
-		ProfileName:   profileName,
-		Scheduler:     config.SchedOther,
-		Priority:      0,
-		Nice:          0,
-		Affinity:      topology.RoleAll,
-		WorkerMode:    config.WorkerOneshot,
-		RestoreNative: true,
+		ProfileName:      profileName,
+		Scheduler:        config.SchedOther,
+		Priority:         0,
+		Nice:             0,
+		Affinity:         topology.RoleAll,
+		WorkerMode:       config.WorkerOneshot,
+		ProtectedThreads: prot,
+		RestoreNative:    true,
 	}
 }
 
@@ -1097,6 +1298,9 @@ func (d *Dispatcher) computeRTReadyAt(pid int, prof *config.Profile, fromExec bo
 }
 
 func (d *Dispatcher) handleWarmupTick(ctx context.Context, tick warmupTick) {
+	if d.paused {
+		return
+	}
 	mp, ok := d.managed[tick.pid]
 	if !ok || mp.warmupGen != tick.gen {
 		return

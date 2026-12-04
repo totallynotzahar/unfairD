@@ -1587,3 +1587,255 @@ func TestGamemodeDetectionInStatusInspectDryRunAndLateExec(t *testing.T) {
 		t.Fatalf("expected exactly 2 deduplicated gamemoded_detected log warnings, got %d:\n%s", warnCount, logBuf.String())
 	}
 }
+
+func TestDispatcher_PauseResume_RevertOrder_ProtectedAndEvents(t *testing.T) {
+	allCPUs := []int{0, 1, 2, 3, 4, 5, 6, 7}
+	topo := &topology.Topology{
+		All:        allCPUs,
+		PCoresAll:  []int{0, 1, 2, 3},
+		PCoresPhys: []int{0, 2},
+		ECores:     []int{4, 5, 6, 7},
+		Hybrid:     true,
+	}
+
+	sys := newFakeSystem(allCPUs)
+	// Compositor: kwin_wayland with native RR 1 thread (TID 100).
+	sys.addProcess(
+		config.ProcessIdentity{PID: 100, Comm: "kwin_wayland"},
+		[]procfs.ThreadStat{
+			{PID: 100, TID: 100, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 1, PolicyRaw: procfs.SchedRR},
+		},
+	)
+	// RT workload: osu! (PID 200) with main thread (200), protected PipeWire FF 83 thread (201), and original 200ms RLIMIT_RTTIME.
+	sys.addProcess(
+		config.ProcessIdentity{PID: 200, Comm: "osu!"},
+		[]procfs.ThreadStat{
+			{PID: 200, TID: 200, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0},
+			{PID: 200, TID: 201, Comm: "data-loop.0", Scheduler: config.SchedFIFO, RTPriority: 83, PolicyRaw: procfs.SchedFIFO},
+		},
+	)
+	sys.rlimits[200] = enforcer.Rlimit{Cur: 200_000, Max: 200_000}
+
+	// Non-RT nice workload: sing-box (PID 300) running at OTHER nice -15.
+	sys.addProcess(
+		config.ProcessIdentity{PID: 300, Comm: "sing-box"},
+		[]procfs.ThreadStat{
+			{PID: 300, TID: 300, Comm: "sing-box", Scheduler: config.SchedOther, Nice: 0},
+		},
+	)
+
+	cfgDir := t.TempDir()
+	defDir := filepath.Join(cfgDir, "profiles", "defaults")
+	if err := os.MkdirAll(defDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeH := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeH(filepath.Join(cfgDir, "config.hjson"), `{
+		enabled_profiles: ["osu", "vpn"]
+		rt_time_limit: "10s"
+		compositor: { enabled: true, scheduler: "RR", step: 2, xwayland_step: 1, max_priority: 45 }
+	}`)
+	writeH(filepath.Join(defDir, "osu.hjson"), `{
+		name: "osu"
+		meta: {
+			summary: "osu low-latency RT profile"
+			risk: "medium"
+		}
+		match: { comm_regex: "^osu!$" }
+		general: { scheduler: "OTHER", nice: -20, affinity: "all" }
+		power_plans: {
+			performance: { scheduler: "FIFO", priority: 2, affinity: "p_cores_phys", compositor_boost: true }
+		}
+	}`)
+	writeH(filepath.Join(defDir, "vpn.hjson"), `{
+		name: "vpn"
+		match: { comm_regex: "^sing-box$" }
+		general: { scheduler: "OTHER", nice: -15, affinity: "all" }
+	}`)
+
+	cfg, err := config.Load(filepath.Join(cfgDir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	enf := enforcer.New(sys, sys)
+	enf.SetSelfPID(99999)
+	enf.SetRTTimeLimitUS(cfg.RTTimeLimitUS())
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := &fakeProcSource{ch: make(chan sensors.ProcEvent, 32)}
+	powerSrc := &fakePowerSource{current: "performance", ch: make(chan string, 8)}
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("dispatcher.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = disp.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
+	<-disp.Ready()
+
+	// Verify active initial enforcement.
+	st, err := disp.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Paused || len(st.Managed) != 2 || !st.Compositor.Boosted || st.Compositor.CompositorPrio != 4 {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+	// Verify Inspect includes ProfileMeta.
+	insp, err := disp.Inspect(ctx, 200)
+	if err != nil || insp.ProfileMeta == nil || insp.ProfileMeta.Risk != config.RiskMedium {
+		t.Fatalf("Inspect(200) missing expected ProfileMeta: err=%v meta=%+v", err, insp.ProfileMeta)
+	}
+
+	// Clear syscall log before Pause to assert strict RT-exit ordering!
+	sys.clearLog()
+
+	pRes, err := disp.Pause(ctx)
+	if err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if !pRes.Paused || pRes.AlreadyInState || pRes.RevertedProcesses != 2 || pRes.CompositorBoosted {
+		t.Fatalf("unexpected Pause result: %+v", pRes)
+	}
+
+	// Verify strict Pause revert ordering:
+	// osu! TID 200 reverted to SCHED_OTHER (no RESET_ON_FORK) -> SetPriority(0) -> SetAffinity(all)
+	// -> RLIMIT_RTTIME restored to 200_000 -> compositor TID 100 restored to RR 1.
+	recs := sys.records()
+	idxTargetSched := -1
+	idxTargetNice := -1
+	idxRTTimerRestore := -1
+	idxCompRestore := -1
+	idxVPNNice := -1
+	for i, r := range recs {
+		if r.Op == "SetScheduler" && r.TID == 201 {
+			t.Fatalf("Pause must NOT touch protected PipeWire thread TID 201: %+v", recs)
+		}
+		if r.Op == "SetScheduler" && r.TID == 200 && r.Policy == procfs.SchedNormal && r.Priority == 0 {
+			idxTargetSched = i
+		}
+		if r.Op == "SetPriority" && r.TID == 200 && r.Nice == 0 {
+			idxTargetNice = i
+		}
+		if r.Op == "SetRTTimeLimit" && r.PID == 200 && r.Limit.Cur == 200_000 {
+			idxRTTimerRestore = i
+		}
+		if r.Op == "SetScheduler" && r.TID == 100 && r.Policy == (procfs.SchedRR|procfs.SchedResetOnFork) && r.Priority == 1 {
+			idxCompRestore = i
+		}
+		if r.Op == "SetPriority" && r.TID == 300 && r.Nice == 0 {
+			idxVPNNice = i
+		}
+	}
+	if idxTargetSched < 0 || idxTargetNice < 0 || idxRTTimerRestore < 0 || idxCompRestore < 0 || idxVPNNice < 0 {
+		t.Fatalf("missing expected revert syscalls on Pause (sched=%d nice=%d rlimit=%d comp=%d vpn=%d):\n%v",
+			idxTargetSched, idxTargetNice, idxRTTimerRestore, idxCompRestore, idxVPNNice, recs)
+	}
+	if !(idxTargetSched < idxTargetNice && idxTargetNice < idxRTTimerRestore && idxRTTimerRestore < idxCompRestore) {
+		t.Fatalf("Pause violated strict RT-exit order (sched=%d < nice=%d < rlimit=%d < comp=%d):\n%v",
+			idxTargetSched, idxTargetNice, idxRTTimerRestore, idxCompRestore, recs)
+	}
+
+	// Verify final OS state while paused: osu! OTHER 0 all, protected 201 still FIFO 83, vpn OTHER 0, kwin RR 1.
+	st200, cpus200, _ := sys.threadState(200, 200)
+	st201, _, _ := sys.threadState(200, 201)
+	st300, _, _ := sys.threadState(300, 300)
+	st100, _, _ := sys.threadState(100, 100)
+	if st200.Scheduler != config.SchedOther || st200.Nice != 0 || !slices.Equal(cpus200, allCPUs) {
+		t.Fatalf("osu! main thread not reverted: %+v cpus=%v", st200, cpus200)
+	}
+	if st201.Scheduler != config.SchedFIFO || st201.RTPriority != 83 {
+		t.Fatalf("protected PipeWire thread altered on Pause: %+v", st201)
+	}
+	if st300.Scheduler != config.SchedOther || st300.Nice != 0 {
+		t.Fatalf("sing-box not reverted to nice 0 on Pause: %+v", st300)
+	}
+	if st100.Scheduler != config.SchedRR || st100.RTPriority != 1 {
+		t.Fatalf("kwin_wayland not restored on Pause: %+v", st100)
+	}
+
+	// Idempotent second Pause.
+	pRes2, err := disp.Pause(ctx)
+	if err != nil || !pRes2.Paused || !pRes2.AlreadyInState {
+		t.Fatalf("second Pause = (%+v, %v), want AlreadyInState=true", pRes2, err)
+	}
+
+	// Status while paused reports Paused=true and zero managed workers.
+	stPaused, err := disp.Status(ctx)
+	if err != nil || !stPaused.Paused || stPaused.PausedSince == nil || len(stPaused.Managed) != 0 {
+		t.Fatalf("unexpected paused Status: %+v err=%v", stPaused, err)
+	}
+
+	// While paused, EXEC events and Reload must NOT touch any processes.
+	sys.clearLog()
+	sys.addProcess(
+		config.ProcessIdentity{PID: 400, Comm: "sing-box"},
+		[]procfs.ThreadStat{{PID: 400, TID: 400, Comm: "sing-box", Scheduler: config.SchedOther, Nice: 0}},
+	)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 400, TID: 400}
+	if err := disp.Reload(ctx, cfg); err != nil {
+		t.Fatalf("Reload while paused: %v", err)
+	}
+	if len(sys.records()) != 0 {
+		t.Fatalf("expected zero syscalls while paused, got %v", sys.records())
+	}
+
+	// Resume must boost compositor BEFORE promoting osu! back to RT, and pick up PID 400 too.
+	sys.clearLog()
+	rRes, err := disp.Resume(ctx)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if rRes.Paused || rRes.AlreadyInState || rRes.ManagedProcesses != 3 || !rRes.CompositorBoosted {
+		t.Fatalf("unexpected Resume result: %+v", rRes)
+	}
+
+	resumeRecs := sys.records()
+	idxCompBoost := -1
+	idxRlimitRaise := -1
+	idxOsuRT := -1
+	for i, r := range resumeRecs {
+		if r.Op == "SetScheduler" && r.TID == 100 && r.Policy == (procfs.SchedRR|procfs.SchedResetOnFork) && r.Priority == 4 {
+			idxCompBoost = i
+		}
+		if r.Op == "SetRTTimeLimit" && r.PID == 200 && r.Limit.Cur == 10_000_000 {
+			idxRlimitRaise = i
+		}
+		if r.Op == "SetScheduler" && r.TID == 200 && r.Policy == (procfs.SchedFIFO|procfs.SchedResetOnFork) && r.Priority == 2 {
+			idxOsuRT = i
+		}
+	}
+	if !(idxCompBoost >= 0 && idxCompBoost < idxRlimitRaise && idxRlimitRaise < idxOsuRT) {
+		t.Fatalf("Resume violated strict RT-entry order (comp=%d < rlimit=%d < rt=%d):\n%v",
+			idxCompBoost, idxRlimitRaise, idxOsuRT, resumeRecs)
+	}
+
+	// Idempotent second Resume.
+	rRes2, err := disp.Resume(ctx)
+	if err != nil || rRes2.Paused || !rRes2.AlreadyInState {
+		t.Fatalf("second Resume = (%+v, %v), want AlreadyInState=true", rRes2, err)
+	}
+}

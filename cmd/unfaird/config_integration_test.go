@@ -22,6 +22,11 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	if len(cfg.Profiles) != 6 {
 		t.Fatalf("expected 6 sample profiles, got %d", len(cfg.Profiles))
 	}
+	for _, p := range cfg.Profiles {
+		if p.Meta.Summary == "" || p.Meta.Why == "" || p.Meta.Risk == "" {
+			t.Fatalf("sample profile %q missing required meta fields (summary/why/risk): %+v", p.Name, p.Meta)
+		}
+	}
 	if got := cfg.RTTimeLimitUS(); got != config.DefaultRTTimeLimitUS {
 		t.Fatalf("sample config rt_time_limit = %d us, want %d us (10s)", got, config.DefaultRTTimeLimitUS)
 	}

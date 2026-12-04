@@ -15,10 +15,11 @@ import (
 )
 
 type stubHandler struct {
-	reloadCount   int
-	lastOverride  string
-	lastCleared   bool
-	lastPolicy    *config.Policy
+	reloadCount  int
+	lastOverride string
+	lastCleared  bool
+	lastPolicy   *config.Policy
+	paused       bool
 }
 
 func (h *stubHandler) Status(_ context.Context) (dispatcher.DaemonStatus, error) {
@@ -67,6 +68,27 @@ func (h *stubHandler) Override(_ context.Context, target string, pol *config.Pol
 	h.lastCleared = clear
 	h.lastPolicy = pol
 	return OverrideResult{Target: target, Cleared: clear, Policy: pol}, nil
+}
+
+func (h *stubHandler) Pause(_ context.Context) (dispatcher.PauseResult, error) {
+	already := h.paused
+	h.paused = true
+	return dispatcher.PauseResult{
+		Paused:            true,
+		AlreadyInState:    already,
+		RevertedProcesses: 2,
+	}, nil
+}
+
+func (h *stubHandler) Resume(_ context.Context) (dispatcher.PauseResult, error) {
+	already := !h.paused
+	h.paused = false
+	return dispatcher.PauseResult{
+		Paused:            false,
+		AlreadyInState:    already,
+		ManagedProcesses:  2,
+		CompositorBoosted: true,
+	}, nil
 }
 
 func TestServer_StaleSocketCleanup_Permissions_RPCs_AndExitRemoval(t *testing.T) {
@@ -146,6 +168,15 @@ func TestServer_StaleSocketCleanup_Permissions_RPCs_AndExitRemoval(t *testing.T)
 	ov, err := client.Override(ctx, "osu", &config.Policy{Scheduler: config.SchedOther, Nice: &niceVal}, false)
 	if err != nil || ov.Target != "osu" || ov.Cleared {
 		t.Fatalf("Override = (%+v, %v)", ov, err)
+	}
+
+	pRes, err := client.Pause(ctx)
+	if err != nil || !pRes.Paused || pRes.AlreadyInState || pRes.RevertedProcesses != 2 {
+		t.Fatalf("Pause = (%+v, %v)", pRes, err)
+	}
+	rRes, err := client.Resume(ctx)
+	if err != nil || rRes.Paused || rRes.AlreadyInState || rRes.ManagedProcesses != 2 || !rRes.CompositorBoosted {
+		t.Fatalf("Resume = (%+v, %v)", rRes, err)
 	}
 
 	// 2. Graceful shutdown must remove the socket file cleanly.

@@ -21,6 +21,7 @@ import (
 	"github.com/totallynotzahar/unfairD/internal/compositor"
 	"github.com/totallynotzahar/unfairD/internal/config"
 	"github.com/totallynotzahar/unfairD/internal/dispatcher"
+	"github.com/totallynotzahar/unfairD/internal/doctor"
 	"github.com/totallynotzahar/unfairD/internal/enforcer"
 	"github.com/totallynotzahar/unfairD/internal/ipc"
 	"github.com/totallynotzahar/unfairD/internal/procfs"
@@ -55,6 +56,8 @@ func main() {
 		err = runTopology(args)
 	case "dry-run":
 		err = runDryRun(args)
+	case "doctor":
+		err = runDoctor(args)
 	case "profile":
 		err = runProfile(args)
 	case "ananicy":
@@ -71,6 +74,10 @@ func main() {
 		err = runReload(args)
 	case "override":
 		err = runOverride(args)
+	case "pause":
+		err = runPause(args)
+	case "resume":
+		err = runResume(args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
 		printUsage()
@@ -89,6 +96,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "Standalone commands (no daemon required):")
 	fmt.Fprintln(os.Stderr, "  topology   Inspect sysfs CPU topology and semantic core roles")
 	fmt.Fprintln(os.Stderr, "  dry-run    Evaluate config against live /proc without modifying any process")
+	fmt.Fprintln(os.Stderr, "  doctor     Run read-only environment & conflict diagnostics (kernel, scx, caps, ananicy, gamemoded)")
 	fmt.Fprintln(os.Stderr, "  profile    Inspect merged profiles and defaults/user sources (list | show <name>)")
 	fmt.Fprintln(os.Stderr, "  ananicy    Manage automatic ananicy-cpp overrides (preview | sync | clean)")
 	fmt.Fprintln(os.Stderr, "  version    Print unfaird version")
@@ -98,6 +106,8 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  status     Show live daemon dashboard over Unix socket")
 	fmt.Fprintln(os.Stderr, "  watch      Live refreshing terminal monitor (btop-style; supports --pid)")
 	fmt.Fprintln(os.Stderr, "  inspect    Inspect how the daemon classifies and schedules a PID (--threads)")
+	fmt.Fprintln(os.Stderr, "  pause      Cleanly revert all managed tweaks and pause enforcement (no sudo)")
+	fmt.Fprintln(os.Stderr, "  resume     Rescan /proc and resume scheduling enforcement after pause")
 	fmt.Fprintln(os.Stderr, "  reload     Reload HJSON configuration live")
 	fmt.Fprintln(os.Stderr, "  override   Apply or clear a manual policy override for a profile or PID")
 }
@@ -168,6 +178,37 @@ func runDryRun(args []string) error {
 	}
 
 	ui.RenderDryRun(os.Stdout, cfg.ConfigPath, len(cfg.Profiles), report, ui.DefaultOptions(*noColor))
+	return nil
+}
+
+func runDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
+	sock := fs.String("socket", "", "override daemon Unix control socket path")
+	asJSON := fs.Bool("json", false, "output doctor report as JSON")
+	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rep := doctor.Run(ctx, doctor.Options{
+		Version:    version,
+		ConfigPath: *cfgPath,
+		SocketPath: *sock,
+	})
+	if *asJSON {
+		if err := printJSON(rep); err != nil {
+			return err
+		}
+	} else {
+		ui.RenderDoctor(os.Stdout, rep, ui.DefaultOptions(*noColor))
+	}
+	if rep.Summary.Fail > 0 {
+		return fmt.Errorf("doctor reported %d failing check(s)", rep.Summary.Fail)
+	}
 	return nil
 }
 
@@ -370,6 +411,14 @@ func (h *daemonIPCHandler) Override(ctx context.Context, target string, pol *con
 		Policy:   applied,
 		Warnings: warns,
 	}, nil
+}
+
+func (h *daemonIPCHandler) Pause(ctx context.Context) (dispatcher.PauseResult, error) {
+	return h.disp.Pause(ctx)
+}
+
+func (h *daemonIPCHandler) Resume(ctx context.Context) (dispatcher.PauseResult, error) {
+	return h.disp.Resume(ctx)
 }
 
 func runDaemon(args []string) error {
@@ -686,6 +735,58 @@ func runReload(args []string) error {
 	}
 	fmt.Printf("Reloaded %s (%d profiles active)\n", res.ConfigPath, res.ProfilesLoaded)
 	printWarnings(res.Warnings)
+	return nil
+}
+
+func runPause(args []string) error {
+	fs := flag.NewFlagSet("pause", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	asJSON := fs.Bool("json", false, "output pause result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := ipc.NewClient(*sock).Pause(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	if res.AlreadyInState {
+		fmt.Println("unfaird is already paused.")
+		return nil
+	}
+	fmt.Printf("Paused unfaird (reverted %d managed process(es), compositor restored).\n", res.RevertedProcesses)
+	return nil
+}
+
+func runResume(args []string) error {
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	sock := fs.String("socket", config.DefaultSocketPath, "path to daemon Unix control socket")
+	asJSON := fs.Bool("json", false, "output resume result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := ipc.NewClient(*sock).Resume(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	if res.AlreadyInState {
+		fmt.Printf("unfaird is already active (%d managed process(es)).\n", res.ManagedProcesses)
+		return nil
+	}
+	fmt.Printf("Resumed unfaird (%d managed process(es), compositor_boosted=%v).\n", res.ManagedProcesses, res.CompositorBoosted)
 	return nil
 }
 

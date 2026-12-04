@@ -6,6 +6,17 @@
 {
   name: "vpn"
   description: "VPN tunnel daemons (sing-box / xray)"
+  meta: {
+    summary: "Keeps VPN tunnel daemons responsive at SCHED_OTHER nice -15 when idle and automatically caps them to nice -10 while any game or streaming profile is active."
+    why: "Prevents encrypted tunnel encryption/routing bursts from preempting games or streams while still prioritizing network traffic over heavy background tasks."
+    tested_on: [
+      "ASUS Vivobook S 16 (Core 5 210H, CachyOS, scx_lavd, sing-box)"
+    ]
+    caveats: [
+      "Runs in oneshot mode; context cap triggers whenever any managed profile has tag 'game' or 'streaming'."
+    ]
+    risk: "low"
+  }
   priority_order: 40
   tags: ["vpn", "network"]
   worker_mode: "oneshot"

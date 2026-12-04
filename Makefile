@@ -11,6 +11,7 @@ verify:
 smoke: verify
 	$(BINARY) topology
 	$(BINARY) dry-run --config ./configs/config.hjson
+	$(BINARY) doctor --config ./configs/config.hjson
 	$(BINARY) profile list --config ./configs/config.hjson
 	$(BINARY) profile show --config ./configs/config.hjson osu
 	$(BINARY) ananicy preview --config ./configs/config.hjson

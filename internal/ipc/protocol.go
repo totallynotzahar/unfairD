@@ -12,6 +12,8 @@ const (
 	ActionInspect  = "inspect"
 	ActionReload   = "reload"
 	ActionOverride = "override"
+	ActionPause    = "pause"
+	ActionResume   = "resume"
 )
 
 // Request is a single newline-delimited JSON RPC message from CLI to daemon.

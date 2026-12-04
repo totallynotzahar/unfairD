@@ -69,6 +69,20 @@ func (c *Client) Override(ctx context.Context, target string, pol *config.Policy
 	return out, err
 }
 
+// Pause instructs the running daemon to revert all managed tweaks and pause enforcement.
+func (c *Client) Pause(ctx context.Context) (dispatcher.PauseResult, error) {
+	var out dispatcher.PauseResult
+	err := c.call(ctx, Request{Action: ActionPause}, &out)
+	return out, err
+}
+
+// Resume instructs a paused daemon to rescan /proc and resume scheduling enforcement.
+func (c *Client) Resume(ctx context.Context) (dispatcher.PauseResult, error) {
+	var out dispatcher.PauseResult
+	err := c.call(ctx, Request{Action: ActionResume}, &out)
+	return out, err
+}
+
 func (c *Client) call(ctx context.Context, req Request, out any) error {
 	var dialer net.Dialer
 	dialCtx, cancel := context.WithTimeout(ctx, c.timeout)
