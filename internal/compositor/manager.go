@@ -44,6 +44,18 @@ type StackInfo struct {
 	Processes []DetectedProcess `json:"processes,omitempty"`
 }
 
+// XWaylandPIDs returns all discovered Xwayland PIDs in the stack sorted ascending.
+func (s StackInfo) XWaylandPIDs() []int {
+	var pids []int
+	for _, p := range s.Processes {
+		if p.Role == RoleXWayland {
+			pids = append(pids, p.PID)
+		}
+	}
+	slices.Sort(pids)
+	return pids
+}
+
 // SavedThread records the pre-boost scheduling state of a single compositor TID.
 type SavedThread struct {
 	PID        int              `json:"pid"`
@@ -54,15 +66,30 @@ type SavedThread struct {
 	Nice       int              `json:"nice"`
 }
 
+// BoostRequest describes the desired compositor boost state calculated by the dispatcher.
+type BoostRequest struct {
+	// MaxRT is the highest active RT priority requesting compositor_boost (0 for non-RT boost).
+	MaxRT int `json:"max_rt"`
+	// NeedBoost must be true whenever at least one active workload (RT or opt-in SCHED_OTHER)
+	// requests compositor boost. When false, EnsureBoost restores any active boost cleanly.
+	NeedBoost bool `json:"need_boost"`
+	// NeedXWayland must be true ONLY when at least one boosted workload is an XWayland client
+	// (detected via NETLINK_SOCK_DIAG or forced via profile `wayland: "no"`).
+	// When false on a Wayland stack, Xwayland threads are never boosted and any previously
+	// boosted Xwayland threads are restored immediately from snapshot.
+	NeedXWayland bool `json:"need_xwayland"`
+}
+
 // State is a read-only status snapshot exposed to CLI/IPC.
 type State struct {
-	Enabled         bool       `json:"enabled"`
-	Boosted         bool       `json:"boosted"`
-	Stack           StackKind  `json:"stack"`
-	CurrentMaxRT    int        `json:"current_max_rt"`
-	CompositorPrio  int        `json:"compositor_prio"`
-	XWaylandPrio    int        `json:"xwayland_prio"`
-	BoostedTIDCount int        `json:"boosted_tid_count"`
+	Enabled         bool      `json:"enabled"`
+	Boosted         bool      `json:"boosted"`
+	XWaylandBoosted bool      `json:"xwayland_boosted"`
+	Stack           StackKind `json:"stack"`
+	CurrentMaxRT    int       `json:"current_max_rt"`
+	CompositorPrio  int       `json:"compositor_prio"`
+	XWaylandPrio    int       `json:"xwayland_prio"`
+	BoostedTIDCount int       `json:"boosted_tid_count"`
 }
 
 // DetectStack inspects a process list and identifies Wayland (kwin_wayland + Xwayland)
@@ -74,7 +101,7 @@ func DetectStack(procs []config.ProcessIdentity) StackInfo {
 	hasX11 := false
 
 	for _, p := range procs {
-		role, ok := classifyProcess(p)
+		role, ok := ClassifyProcess(p)
 		if !ok {
 			continue
 		}
@@ -100,7 +127,9 @@ func DetectStack(procs []config.ProcessIdentity) StackInfo {
 	return StackInfo{Kind: StackNone}
 }
 
-func classifyProcess(p config.ProcessIdentity) (TargetRole, bool) {
+// ClassifyProcess identifies whether p is a managed compositor stack daemon
+// (kwin_wayland, Xwayland, Xorg, or kwin_x11), explicitly excluding wrappers.
+func ClassifyProcess(p config.ProcessIdentity) (TargetRole, bool) {
 	comm := strings.TrimSpace(p.Comm)
 	exeBase := strings.TrimSuffix(filepath.Base(p.Exe), " (deleted)")
 	cmdLower := strings.ToLower(p.Cmdline)
@@ -132,6 +161,9 @@ func classifyProcess(p config.ProcessIdentity) (TargetRole, bool) {
 //   - Never uses worker protected_threads (RespectProtected is always false).
 //   - For kwin_wayland, boosts ONLY already-existing native SCHED_RR threads
 //     (never touches SCHED_OTHER, SCHED_BATCH, or SCHED_FIFO threads).
+//   - For Xwayland on Wayland, boosts ONLY when req.NeedXWayland is true (and excludes
+//     Mesa background workers :sh*, :disk$*, :traceq*, llvmpipe-*). When NeedXWayland
+//     drops to false while Wayland workloads stay active, Xwayland is restored immediately.
 //   - Caps priority strictly at cfg.MaxPriority (default 45, always <= 49 < IRQ FF 50).
 //   - Snapshots original per-TID state before first modification and restores strictly from snapshot.
 type Manager struct {
@@ -141,6 +173,7 @@ type Manager struct {
 	enforcer *enforcer.Enforcer
 
 	boosted      bool
+	xwayBoosted  bool
 	lastStack    StackKind
 	currentMaxRT int
 	compPrio     int
@@ -173,6 +206,7 @@ func (m *Manager) Status() State {
 	return State{
 		Enabled:         m.cfg.IsEnabled(),
 		Boosted:         m.boosted,
+		XWaylandBoosted: m.xwayBoosted,
 		Stack:           m.lastStack,
 		CurrentMaxRT:    m.currentMaxRT,
 		CompositorPrio:  m.compPrio,
@@ -181,16 +215,23 @@ func (m *Manager) Status() State {
 	}
 }
 
-// EnsureBoost raises compositor thread priorities above maxRT according to the configured ladder:
-//   P_comp = min(max_priority, maxRT + step)
-//   P_xway = min(max_priority, maxRT + xwayland_step)
+// EnsureBoost raises (or adjusts) compositor thread priorities according to the configured ladder:
+//
+//	P_comp = min(max_priority, maxRT + step)           (>= 2 even when maxRT == 0)
+//	P_xway = min(max_priority, maxRT + xwayland_step)  (>= 1 even when maxRT == 0, only if NeedXWayland)
+//
 // Must be called synchronously BEFORE any target workload enters RT.
-func (m *Manager) EnsureBoost(maxRT int) error {
+func (m *Manager) EnsureBoost(req BoostRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.cfg.IsEnabled() || maxRT <= 0 {
-		return nil
+	if !m.cfg.IsEnabled() || !req.NeedBoost {
+		return m.restoreLocked()
+	}
+
+	maxRT := req.MaxRT
+	if maxRT < 0 {
+		maxRT = 0
 	}
 
 	procs, err := m.proc.ListProcesses()
@@ -211,7 +252,19 @@ func (m *Manager) EnsureBoost(maxRT int) error {
 	}
 
 	var firstErr error
+	// If no active boosted workload needs XWayland anymore, restore previously boosted
+	// Xwayland threads immediately from their per-TID snapshots while keeping kwin_wayland boosted.
+	if stack.Kind == StackWayland && !req.NeedXWayland {
+		if err := m.restoreRoleLocked(RoleXWayland); err != nil {
+			firstErr = err
+		}
+	}
+
 	for _, dp := range stack.Processes {
+		if stack.Kind == StackWayland && dp.Role == RoleXWayland && !req.NeedXWayland {
+			continue
+		}
+
 		stats, err := m.proc.ListThreadStats(dp.PID)
 		if err != nil {
 			if procfs.IsNotExist(err) {
@@ -233,9 +286,14 @@ func (m *Manager) EnsureBoost(maxRT int) error {
 				continue
 			}
 
-			// Snapshot original state ONLY on first touch (never overwrite baseline on ladder updates).
-			if _, exists := m.snapshots[st.TID]; !exists {
-				m.snapshots[st.TID] = SavedThread{
+			snap, exists := m.snapshots[st.TID]
+			if !exists {
+				// Never touch or downgrade a native RT thread that is already at or above targetPrio
+				// under the desired RT scheduler (e.g. native kwin RR 2 when non-RT boost targets RR 2).
+				if st.Scheduler == sched && st.RTPriority >= targetPrio {
+					continue
+				}
+				snap = SavedThread{
 					PID:        dp.PID,
 					TID:        st.TID,
 					Role:       dp.Role,
@@ -243,19 +301,22 @@ func (m *Manager) EnsureBoost(maxRT int) error {
 					RTPriority: st.RTPriority,
 					Nice:       st.Nice,
 				}
+				m.snapshots[st.TID] = snap
 			}
 
-			// Never downgrade a native thread that is already at a higher RT priority than targetPrio.
-			if st.Scheduler.IsRT() && st.RTPriority > targetPrio {
-				// Keep original priority if this thread was not previously raised by us above its baseline.
-				if snap := m.snapshots[st.TID]; snap.Scheduler.IsRT() && snap.RTPriority >= targetPrio {
-					continue
-				}
+			// Never downgrade below the thread's original native RT priority baseline,
+			// while still allowing clean step-downs from a previously higher boost level.
+			desiredPrio := targetPrio
+			if snap.Scheduler.IsRT() && snap.RTPriority > desiredPrio {
+				desiredPrio = snap.RTPriority
+			}
+			if st.Scheduler == sched && st.RTPriority == desiredPrio {
+				continue
 			}
 
 			_, err := m.enforcer.ApplyThread(st, enforcer.ApplyTarget{
 				Scheduler:        sched,
-				Priority:         targetPrio,
+				Priority:         desiredPrio,
 				RespectProtected: false, // Worker protected_threads NEVER apply to compositor/manager.
 			})
 			if err != nil && !procfs.IsNotExist(err) && firstErr == nil {
@@ -264,11 +325,35 @@ func (m *Manager) EnsureBoost(maxRT int) error {
 		}
 	}
 
+	hasXWaySnap := false
+	for _, snap := range m.snapshots {
+		if snap.Role == RoleXWayland {
+			hasXWaySnap = true
+			break
+		}
+	}
+
 	if len(m.snapshots) > 0 {
 		m.boosted = true
 		m.currentMaxRT = maxRT
 		m.compPrio = compPrio
-		m.xwayPrio = xwayPrio
+		if stack.Kind == StackWayland {
+			m.xwayBoosted = hasXWaySnap
+			if hasXWaySnap {
+				m.xwayPrio = xwayPrio
+			} else {
+				m.xwayPrio = 0
+			}
+		} else {
+			m.xwayBoosted = false
+			m.xwayPrio = xwayPrio
+		}
+	} else {
+		m.boosted = false
+		m.xwayBoosted = false
+		m.currentMaxRT = 0
+		m.compPrio = 0
+		m.xwayPrio = 0
 	}
 
 	return firstErr
@@ -280,18 +365,56 @@ func (m *Manager) EnsureBoost(maxRT int) error {
 func (m *Manager) Restore() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.restoreLocked()
+}
 
+func (m *Manager) restoreLocked() error {
 	if !m.boosted && len(m.snapshots) == 0 {
 		return nil
 	}
 
-	// Deterministic TID order for reproducible behavior and tests.
 	tids := make([]int, 0, len(m.snapshots))
 	for tid := range m.snapshots {
 		tids = append(tids, tid)
 	}
 	slices.Sort(tids)
 
+	firstErr := m.restoreTIDsLocked(tids)
+
+	m.snapshots = make(map[int]SavedThread)
+	m.boosted = false
+	m.xwayBoosted = false
+	m.currentMaxRT = 0
+	m.compPrio = 0
+	m.xwayPrio = 0
+
+	return firstErr
+}
+
+func (m *Manager) restoreRoleLocked(role TargetRole) error {
+	var tids []int
+	for tid, snap := range m.snapshots {
+		if snap.Role == role {
+			tids = append(tids, tid)
+		}
+	}
+	if len(tids) == 0 {
+		return nil
+	}
+	slices.Sort(tids)
+
+	firstErr := m.restoreTIDsLocked(tids)
+	for _, tid := range tids {
+		delete(m.snapshots, tid)
+	}
+	if role == RoleXWayland {
+		m.xwayBoosted = false
+		m.xwayPrio = 0
+	}
+	return firstErr
+}
+
+func (m *Manager) restoreTIDsLocked(tids []int) error {
 	var firstErr error
 	for _, tid := range tids {
 		snap := m.snapshots[tid]
@@ -316,13 +439,6 @@ func (m *Manager) Restore() error {
 			firstErr = err
 		}
 	}
-
-	m.snapshots = make(map[int]SavedThread)
-	m.boosted = false
-	m.currentMaxRT = 0
-	m.compPrio = 0
-	m.xwayPrio = 0
-
 	return firstErr
 }
 

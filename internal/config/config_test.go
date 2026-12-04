@@ -776,3 +776,114 @@ func TestProfileMeta_MergeInheritanceAndValidation(t *testing.T) {
 		t.Fatalf("summary.Risk = %q, want %q", sum.Risk, RiskMedium)
 	}
 }
+
+func TestWaylandMode_OverlayInheritanceAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["a", "b", "c", "d"]
+	}`)
+	// a: default omitted -> WaylandAuto (builtin)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "a.hjson"), `{
+	  match: { comm_regex: "^a$" }
+	  general: { scheduler: "OTHER", nice: -10 }
+	}`)
+	// b: defaults="yes", user="default" -> inherits "yes"
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "b.hjson"), `{
+	  wayland: "yes"
+	  match: { comm_regex: "^b$" }
+	  general: { scheduler: "OTHER", nice: -10 }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "b.hjson"), `{
+	  wayland: "default"
+	}`)
+	// c: defaults="auto", user=false (bool) -> normalized to "no"
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "c.hjson"), `{
+	  wayland: "auto"
+	  match: { comm_regex: "^c$" }
+	  general: { scheduler: "OTHER", nice: -10 }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "c.hjson"), `{
+	  wayland: false
+	}`)
+	// d: defaults="yes", user="maybe" -> invalid fallback warning, keeps "yes"
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "d.hjson"), `{
+	  wayland: "yes"
+	  match: { comm_regex: "^d$" }
+	  general: { scheduler: "OTHER", nice: -10 }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "user", "d.hjson"), `{
+	  wayland: "maybe"
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	byName := make(map[string]*Profile, len(cfg.Profiles))
+	for _, p := range cfg.Profiles {
+		byName[p.Name] = p
+	}
+
+	if byName["a"].EffectiveWayland() != WaylandAuto || byName["a"].FieldSources["wayland"] != "builtin" {
+		t.Fatalf("profile a wayland = %q (src=%s), want auto/builtin", byName["a"].EffectiveWayland(), byName["a"].FieldSources["wayland"])
+	}
+	if byName["b"].EffectiveWayland() != WaylandYes || byName["b"].FieldSources["wayland"] != "default" {
+		t.Fatalf("profile b wayland = %q (src=%s), want yes/default", byName["b"].EffectiveWayland(), byName["b"].FieldSources["wayland"])
+	}
+	if byName["c"].EffectiveWayland() != WaylandNo || byName["c"].FieldSources["wayland"] != "user" {
+		t.Fatalf("profile c wayland = %q (src=%s), want no/user", byName["c"].EffectiveWayland(), byName["c"].FieldSources["wayland"])
+	}
+	if byName["d"].EffectiveWayland() != WaylandYes || byName["d"].FieldSources["wayland"] != "fallback" {
+		t.Fatalf("profile d wayland = %q (src=%s), want yes/fallback", byName["d"].EffectiveWayland(), byName["d"].FieldSources["wayland"])
+	}
+	if !hasWarningCode(cfg.Warnings, WarnInvalidValueFallback) {
+		t.Fatalf("expected invalid_value_fallback warning for d.wayland, got %+v", cfg.Warnings)
+	}
+}
+
+func TestSchedOtherCompositorBoost_OptInAndNonRTBounds(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["xway-nice", "batch-bg"]
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "xway-nice.hjson"), `{
+	  match: { comm_regex: "^xgame$" }
+	  general: { scheduler: "OTHER", nice: -20, affinity: "all", compositor_boost: true }
+	  power_plans: {
+	    power-saver: { nice: -5, compositor_boost: false }
+	  }
+	}`)
+	writeTestFile(t, filepath.Join(dir, "profiles", "defaults", "batch-bg.hjson"), `{
+	  match: { comm_regex: "^bg$" }
+	  general: { scheduler: "BATCH", nice: 10, affinity: "all", compositor_boost: true }
+	}`)
+
+	cfg, err := Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var xgame, bg *Profile
+	for _, p := range cfg.Profiles {
+		if p.Name == "xway-nice" {
+			xgame = p
+		} else if p.Name == "batch-bg" {
+			bg = p
+		}
+	}
+
+	cBal := Resolve(cfg, xgame, EnvContext{PowerProfile: "balanced", CompositorStack: "wayland"})
+	if !cBal.CompositorBoost || !cBal.NeedsCompositorBoost() || cBal.MaxBoostedRT() != 0 {
+		t.Fatalf("expected opt-in SCHED_OTHER compositor boost in balanced, got %+v", cBal)
+	}
+
+	cPS := Resolve(cfg, xgame, EnvContext{PowerProfile: "power-saver", CompositorStack: "wayland"})
+	if cPS.CompositorBoost || cPS.NeedsCompositorBoost() {
+		t.Fatalf("expected power-saver compositor_boost=false to disable boost, got %+v", cPS)
+	}
+
+	// BATCH / IDLE must never trigger compositor boost even if compositor_boost: true is set.
+	cBG := Resolve(cfg, bg, EnvContext{PowerProfile: "performance", CompositorStack: "wayland"})
+	if cBG.CompositorBoost || cBG.NeedsCompositorBoost() {
+		t.Fatalf("BATCH must never request compositor boost, got %+v", cBG)
+	}
+}

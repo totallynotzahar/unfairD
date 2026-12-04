@@ -83,7 +83,8 @@ type GamemodeDetector interface {
 // LinuxReader reads process and thread metadata from a Linux procfs mount.
 type LinuxReader struct {
 	Root       string
-	ClockTicks uint64 // ticks per second (USER_HZ); defaults to AT_CLKTCK / 100
+	ClockTicks uint64         // ticks per second (USER_HZ); defaults to AT_CLKTCK / 100
+	UnixPeers  UnixPeerDumper // optional override for NETLINK_SOCK_DIAG AF_UNIX peer lookup (tests)
 }
 
 // NewLinuxReader returns a Reader backed by /proc.

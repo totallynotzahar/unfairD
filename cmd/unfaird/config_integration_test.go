@@ -124,9 +124,13 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	if len(csgo.ThreadRules) != 3 || csgo.ThreadRules[0].Name != "gl_driver" || csgo.ThreadRules[1].Name != "shaders" || csgo.ThreadRules[2].Name != "background" {
 		t.Fatalf("csgo thread_rules = %+v, want [gl_driver, shaders, background]", csgo.ThreadRules)
 	}
+	c = config.Resolve(cfg, csgo, powerSaver)
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.HasRT() || c.NeedsCompositorBoost() {
+		t.Fatalf("csgo power-saver = %+v, want OTHER -5 with no compositor boost", c)
+	}
 	c = config.Resolve(cfg, csgo, balanced)
-	if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll || c.HasRT() {
-		t.Fatalf("csgo balanced = %+v", c)
+	if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll || c.HasRT() || !c.NeedsCompositorBoost() || c.MaxBoostedRT() != 0 {
+		t.Fatalf("csgo balanced = %+v, want OTHER -15 with opt-in non-RT compositor boost", c)
 	}
 	c = config.Resolve(cfg, csgo, perf)
 	if c.Scheduler != config.SchedOther || c.Nice != -20 || c.Affinity != topology.RoleAll {

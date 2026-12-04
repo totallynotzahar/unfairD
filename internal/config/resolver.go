@@ -32,6 +32,7 @@ type Contract struct {
 	Nice             int           `json:"nice"`
 	Affinity         topology.Role `json:"affinity"`
 	CompositorBoost  bool          `json:"compositor_boost"`
+	Wayland          WaylandMode   `json:"wayland,omitempty"`
 	WorkerMode       WorkerMode    `json:"worker_mode"`
 	DebounceMS       int           `json:"debounce_ms"`
 	ResyncMS         int           `json:"resync_ms"`
@@ -127,6 +128,33 @@ func (c Contract) MaxBoostedRT() int {
 		checkRule(r, false)
 	}
 	return maxPrio
+}
+
+// NeedsCompositorBoost reports whether the process baseline policy or any active apply rule
+// in ThreadRules or ProtectedThreads requests compositor_boost (covering both RT policies
+// and opt-in SCHED_OTHER policies where MaxBoostedRT() == 0).
+func (c Contract) NeedsCompositorBoost() bool {
+	if c.MaxBoostedRT() > 0 {
+		return true
+	}
+	if c.Scheduler == SchedOther && c.CompositorBoost {
+		return true
+	}
+	for _, r := range c.ThreadRules {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply &&
+			r.Policy != nil && r.Policy.Scheduler == SchedOther &&
+			r.Policy.CompositorBoost != nil && *r.Policy.CompositorBoost {
+			return true
+		}
+	}
+	for _, r := range c.ProtectedThreads {
+		if r.IsEnabled() && r.EffectiveAction() == ThreadActionApply &&
+			r.Policy != nil && r.Policy.Scheduler == SchedOther &&
+			r.Policy.CompositorBoost != nil && *r.Policy.CompositorBoost {
+			return true
+		}
+	}
+	return false
 }
 
 // HasPinnedAffinity reports whether the process baseline policy or any active apply rule
@@ -266,6 +294,7 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 		Nice:             prof.General.NiceValue(),
 		Affinity:         affinity,
 		CompositorBoost:  compBoost,
+		Wayland:          prof.EffectiveWayland(),
 		WorkerMode:       prof.WorkerMode,
 		DebounceMS:       prof.DebounceMS,
 		ResyncMS:         prof.ResyncMS,
@@ -356,8 +385,9 @@ func Resolve(cfg *GlobalConfig, prof *Profile, env EnvContext) Contract {
 		})
 	}
 
-	// Final invariant: compositor boost makes sense only for RT policies.
-	if !contract.Scheduler.IsRT() {
+	// Final invariant: compositor boost is allowed for RT and opt-in SCHED_OTHER policies,
+	// never for BATCH or IDLE background workloads.
+	if !contract.Scheduler.IsRT() && contract.Scheduler != SchedOther {
 		contract.CompositorBoost = false
 	}
 
@@ -390,10 +420,16 @@ func ResolveThreadRulePolicy(rule ThreadRule, env EnvContext, powerEnabled, defa
 			}
 		}
 	}
-	if !base.Scheduler.IsRT() {
+	if base.Scheduler.IsRT() {
+		if base.CompositorBoost == nil {
+			base.CompositorBoost = boolPtr(defaultBoostForRT)
+		}
+	} else if base.Scheduler == SchedOther {
+		if base.CompositorBoost == nil {
+			base.CompositorBoost = boolPtr(false)
+		}
+	} else {
 		base.CompositorBoost = boolPtr(false)
-	} else if base.CompositorBoost == nil {
-		base.CompositorBoost = boolPtr(defaultBoostForRT)
 	}
 	if base.Affinity == "" {
 		base.Affinity = topology.RoleAll
@@ -469,10 +505,17 @@ func applyCap(c *Contract, capPolicy *Policy, forceAffinity topology.Role, disab
 			if capPolicy.Scheduler.IsRT() {
 				c.Priority = capPolicy.Priority
 				c.Nice = 0
+				if capPolicy.CompositorBoost != nil {
+					c.CompositorBoost = *capPolicy.CompositorBoost
+				}
 			} else {
 				c.Priority = 0
 				c.Nice = capPolicy.NiceValue()
-				c.CompositorBoost = false
+				if capPolicy.CompositorBoost != nil && capPolicy.Scheduler == SchedOther {
+					c.CompositorBoost = *capPolicy.CompositorBoost
+				} else {
+					c.CompositorBoost = false
+				}
 			}
 			changed = true
 		}

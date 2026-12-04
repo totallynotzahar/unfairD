@@ -504,9 +504,10 @@ func newBuiltinProfile(name string) *Profile {
 		Enabled:       boolPtr(true),
 		PriorityOrder: 0,
 		WorkerMode:    WorkerOneshot,
-		DebounceMS:    DefaultDebounceMS,
-		ResyncMS:      DefaultResyncMS,
-		RTDelayMS:     0,
+		DebounceMS:       DefaultDebounceMS,
+		ResyncMS:         DefaultResyncMS,
+		RTDelayMS:        0,
+		Wayland:          WaylandAuto,
 		AnanicySync:      boolPtr(true),
 		ProtectedThreads: DefaultProtectedThreads(),
 		General: Policy{
@@ -521,6 +522,7 @@ func newBuiltinProfile(name string) *Profile {
 			"debounce_ms":       "builtin",
 			"resync_ms":         "builtin",
 			"rt_delay_ms":       "builtin",
+			"wayland":           "builtin",
 			"ananicy_sync":      "builtin",
 			"protected_threads": "builtin",
 			"general":           "builtin",
@@ -752,6 +754,27 @@ func applyProfileLayer(prof *Profile, m map[string]any, source string, warnings 
 			prof.FieldSources["rt_delay_ms"] = source
 		} else {
 			addFallback("rt_delay_ms", v, fmt.Sprintf("%d", prof.RTDelayMS), fmt.Sprintf("rt_delay_ms must be integer >= 0, got %v; keeping %d", v, prof.RTDelayMS))
+		}
+	}
+
+	if v, ok := m["wayland"]; ok && !isDefaultSentinel(v) {
+		switch val := v.(type) {
+		case string:
+			if norm, err := NormalizeWaylandMode(val); err == nil {
+				prof.Wayland = norm
+				prof.FieldSources["wayland"] = source
+			} else {
+				addFallback("wayland", v, string(prof.EffectiveWayland()), fmt.Sprintf("%v; keeping %q", err, prof.EffectiveWayland()))
+			}
+		case bool:
+			if val {
+				prof.Wayland = WaylandYes
+			} else {
+				prof.Wayland = WaylandNo
+			}
+			prof.FieldSources["wayland"] = source
+		default:
+			addFallback("wayland", v, string(prof.EffectiveWayland()), fmt.Sprintf("wayland must be auto, yes, or no, got %v; keeping %q", v, prof.EffectiveWayland()))
 		}
 	}
 

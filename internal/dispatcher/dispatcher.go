@@ -65,26 +65,28 @@ type PauseResult struct {
 
 // InspectResult describes how unfaird classifies and resolves a specific PID (`unfaird inspect`).
 type InspectResult struct {
-	PID         int                         `json:"pid"`
-	Paused      bool                        `json:"paused,omitempty"`
-	Identity    config.ProcessIdentity      `json:"identity"`
-	Matched     bool                        `json:"matched"`
-	ProfileName string                      `json:"profile_name,omitempty"`
-	ProfileMeta *config.ProfileMeta         `json:"profile_meta,omitempty"`
-	Managed     bool                        `json:"managed"`
-	Contract    *config.Contract            `json:"contract,omitempty"`
-	Worker      *worker.Status              `json:"worker,omitempty"`
-	Threads     []enforcer.ThreadInspection `json:"threads,omitempty"`
-	Warnings    []config.ProcessWarning     `json:"warnings,omitempty"`
+	PID             int                         `json:"pid"`
+	Paused          bool                        `json:"paused,omitempty"`
+	Identity        config.ProcessIdentity      `json:"identity"`
+	Matched         bool                        `json:"matched"`
+	ProfileName     string                      `json:"profile_name,omitempty"`
+	ProfileMeta     *config.ProfileMeta         `json:"profile_meta,omitempty"`
+	DisplayProtocol config.DisplayProtocol      `json:"display_protocol,omitempty"`
+	Managed         bool                        `json:"managed"`
+	Contract        *config.Contract            `json:"contract,omitempty"`
+	Worker          *worker.Status              `json:"worker,omitempty"`
+	Threads         []enforcer.ThreadInspection `json:"threads,omitempty"`
+	Warnings        []config.ProcessWarning     `json:"warnings,omitempty"`
 }
 
 // DryRunEntry is a single matched process entry in a read-only dry-run report.
 type DryRunEntry struct {
-	PID      int                         `json:"pid"`
-	Identity config.ProcessIdentity      `json:"identity"`
-	Contract config.Contract             `json:"contract"`
-	Threads  []enforcer.ThreadInspection `json:"threads,omitempty"`
-	Warnings []config.ProcessWarning     `json:"warnings,omitempty"`
+	PID             int                         `json:"pid"`
+	Identity        config.ProcessIdentity      `json:"identity"`
+	DisplayProtocol config.DisplayProtocol      `json:"display_protocol,omitempty"`
+	Contract        config.Contract             `json:"contract"`
+	Threads         []enforcer.ThreadInspection `json:"threads,omitempty"`
+	Warnings        []config.ProcessWarning     `json:"warnings,omitempty"`
 }
 
 // DryRunReport summarizes what unfaird would enforce without touching the OS.
@@ -94,6 +96,8 @@ type DryRunReport struct {
 	CompositorStack      string                 `json:"compositor_stack"`
 	ActiveTags           []string               `json:"active_tags"`
 	DesiredMaxRT         int                    `json:"desired_max_rt"`
+	NeedCompositorBoost  bool                   `json:"need_compositor_boost"`
+	NeedXWaylandBoost    bool                   `json:"need_xwayland_boost"`
 	Entries              []DryRunEntry          `json:"entries"`
 	Warnings             []config.ConfigWarning `json:"warnings,omitempty"`
 }
@@ -109,6 +113,9 @@ type managedProc struct {
 	warnings          []config.ProcessWarning
 	warnedCodes       map[string]bool
 	gamemodeRechecked bool
+	displayProto      config.DisplayProtocol
+	lastDisplayProbe  time.Time
+	displayRechecked  bool
 }
 
 type warmupTick struct {
@@ -139,6 +146,7 @@ type Dispatcher struct {
 	pausedAt        time.Time
 	powerProfile    string
 	compositorStack compositor.StackKind
+	xwaylandPIDs    []int
 	managed         map[int]*managedProc
 	toRemove        map[int]*managedProc
 	manualOverrides map[string]*config.Policy // keyed by profile name or "pid:<pid>"
@@ -544,6 +552,7 @@ func DryRunWithOptions(
 		return DryRunReport{}, fmt.Errorf("dispatcher: dry-run scan /proc: %w", err)
 	}
 	stack := compositor.DetectStack(procs)
+	xwayPIDs := stack.XWaylandPIDs()
 
 	type matchedItem struct {
 		identity config.ProcessIdentity
@@ -587,14 +596,22 @@ func DryRunWithOptions(
 	}
 	for _, item := range matched {
 		c := config.Resolve(cfg, item.profile, env)
-		if maxBoost := c.MaxBoostedRT(); maxBoost > report.DesiredMaxRT {
-			report.DesiredMaxRT = maxBoost
+		proto, procNeedXWay := classifyProcessDisplay(proc, stack.Kind, xwayPIDs, item.identity.PID, item.profile.EffectiveWayland())
+		if c.NeedsCompositorBoost() {
+			report.NeedCompositorBoost = true
+			if maxBoost := c.MaxBoostedRT(); maxBoost > report.DesiredMaxRT {
+				report.DesiredMaxRT = maxBoost
+			}
+			if procNeedXWay {
+				report.NeedXWaylandBoost = true
+			}
 		}
 		entry := DryRunEntry{
-			PID:      item.identity.PID,
-			Identity: item.identity,
-			Contract: c,
-			Warnings: detectProcessWarnings(proc, item.identity.PID),
+			PID:             item.identity.PID,
+			Identity:        item.identity,
+			DisplayProtocol: proto,
+			Contract:        c,
+			Warnings:        detectProcessWarnings(proc, item.identity.PID),
 		}
 		if includeThreads && inspector != nil {
 			if rows, err := inspector.InspectThreads(item.identity.PID, buildInspectTarget(c, topo)); err == nil {
@@ -638,6 +655,24 @@ func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) 
 				mp.gamemodeRechecked = true
 				d.refreshProcessWarnings(mp)
 			}
+			// GUI sockets (X11/XWayland) often open shortly after EXEC once SDL/GL initializes.
+			// Lazily re-probe wayland: "auto" boosted processes on fork (rate-limited) so
+			// Xwayland is elevated as soon as the X11 connection appears.
+			if mp.profile.EffectiveWayland() == config.WaylandAuto &&
+				mp.displayProto != config.DisplayXWayland &&
+				mp.current.NeedsCompositorBoost() &&
+				d.compositorStack == compositor.StackWayland &&
+				len(d.xwaylandPIDs) > 0 {
+				force := !mp.displayRechecked
+				mp.displayRechecked = true
+				if changed, needXWay := d.probeDisplayProtocol(mp, force); changed && needXWay {
+					if mp.worker != nil {
+						mp.worker.NotifyFork()
+					}
+					d.reconcile(ctx)
+					return
+				}
+			}
 			if mp.worker != nil {
 				mp.worker.NotifyFork()
 				return
@@ -660,6 +695,9 @@ func (d *Dispatcher) handleProcEvent(ctx context.Context, ev sensors.ProcEvent) 
 		// must NEVER kill the worker.
 		if !ev.IsProcessExit() {
 			return
+		}
+		if idx := slices.Index(d.xwaylandPIDs, ev.PID); idx >= 0 {
+			d.xwaylandPIDs = slices.Delete(d.xwaylandPIDs, idx, idx+1)
 		}
 		mp, ok := d.managed[ev.PID]
 		if !ok {
@@ -693,9 +731,23 @@ func (d *Dispatcher) inspectAndMatchExec(ctx context.Context, pid int) {
 		return
 	}
 
-	// Update cached compositor stack if a graphical stack daemon just started.
-	if stack := compositor.DetectStack([]config.ProcessIdentity{id}); stack.Kind != compositor.StackNone {
-		d.compositorStack = stack.Kind
+	// Update cached compositor stack & Xwayland PIDs if a graphical stack daemon just started
+	// (including KDE Plasma's lazy-launched Xwayland).
+	if role, ok := compositor.ClassifyProcess(id); ok {
+		switch role {
+		case compositor.RoleKWinWayland:
+			d.compositorStack = compositor.StackWayland
+		case compositor.RoleXWayland:
+			d.compositorStack = compositor.StackWayland
+			if !slices.Contains(d.xwaylandPIDs, id.PID) {
+				d.xwaylandPIDs = append(d.xwaylandPIDs, id.PID)
+				slices.Sort(d.xwaylandPIDs)
+			}
+		case compositor.RoleXorg, compositor.RoleKWinX11:
+			if d.compositorStack != compositor.StackWayland {
+				d.compositorStack = compositor.StackX11
+			}
+		}
 	}
 
 	prof := d.cfg.MatchProcessWithSelfPID(id, d.selfPID)
@@ -713,6 +765,9 @@ func (d *Dispatcher) inspectAndMatchExec(ctx context.Context, pid int) {
 		existing.identity = id
 		existing.profile = prof
 		existing.gamemodeRechecked = false
+		existing.displayProto = ""
+		existing.lastDisplayProbe = time.Time{}
+		existing.displayRechecked = false
 		d.refreshProcessWarnings(existing)
 		d.setWarmupDeadline(pid, existing, d.computeRTReadyAt(pid, prof, true))
 	} else {
@@ -736,6 +791,7 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 
 	stack := compositor.DetectStack(procs)
 	d.compositorStack = stack.Kind
+	d.xwaylandPIDs = stack.XWaylandPIDs()
 
 	alive := make(map[int]config.ProcessIdentity, len(procs))
 	for _, p := range procs {
@@ -799,8 +855,8 @@ func (d *Dispatcher) fullResync(ctx context.Context) error {
 // using a strict synchronous ack-barrier:
 //
 //	Phase 1 (RT Exit / Downgrade): revert exiting/unmatched RT workers -> wait for ack from ALL.
-//	Phase 2 (Compositor):          EnsureBoost(desiredMaxRT) if desiredMaxRT > 0,
-//	                               OR Restore() if desiredMaxRT == 0 (strictly AFTER Phase 1 acks).
+//	Phase 2 (Compositor):          EnsureBoost(req) if any RT or opt-in SCHED_OTHER workload needs boost,
+//	                               OR Restore() if none need boost (strictly AFTER Phase 1 acks).
 //	Phase 3 (RT Entry / Updates):  apply RT & normal contracts -> wait for ack from ALL
 //	                               (strictly AFTER Phase 2 EnsureBoost completes).
 func (d *Dispatcher) reconcile(ctx context.Context) {
@@ -809,6 +865,8 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 
 	desired := make(map[int]config.Contract, len(pids))
 	desiredMaxRT := 0
+	needBoost := false
+	needXWayland := false
 	now := d.now()
 
 	for _, pid := range pids {
@@ -839,8 +897,16 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		}
 
 		desired[pid] = c
-		if maxBoost := c.MaxBoostedRT(); maxBoost > desiredMaxRT {
-			desiredMaxRT = maxBoost
+		if c.NeedsCompositorBoost() {
+			needBoost = true
+			if maxBoost := c.MaxBoostedRT(); maxBoost > desiredMaxRT {
+				desiredMaxRT = maxBoost
+			}
+			if _, procNeedXWay := d.probeDisplayProtocol(mp, true); procNeedXWay {
+				needXWayland = true
+			}
+		} else {
+			d.setStaticDisplayProtocol(mp)
 		}
 	}
 
@@ -891,13 +957,24 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 	}
 
 	// Phase 2: Update Compositor State Machine.
-	// - Entering RT / changing ladder step: EnsureBoost completes synchronously BEFORE Phase 3.
-	// - Leaving RT completely: Restore runs strictly AFTER Phase 1B acks from all RT workers.
+	// - Entering RT / opt-in SCHED_OTHER boost / changing ladder step / toggling XWayland need:
+	//   EnsureBoost completes synchronously BEFORE Phase 3.
+	// - Leaving boosted state completely: Restore runs strictly AFTER Phase 1B acks from all RT workers.
 	compState := d.compositor.Status()
-	if desiredMaxRT > 0 {
-		if !compState.Boosted || compState.CurrentMaxRT != desiredMaxRT {
-			if err := d.compositor.EnsureBoost(desiredMaxRT); err != nil {
-				d.logger.Warn("dispatcher: compositor EnsureBoost failed", "max_rt", desiredMaxRT, "error", err)
+	if needBoost {
+		wantXWayBoost := d.compositorStack == compositor.StackWayland && needXWayland && len(d.xwaylandPIDs) > 0
+		if !compState.Boosted || compState.CurrentMaxRT != desiredMaxRT || compState.XWaylandBoosted != wantXWayBoost {
+			req := compositor.BoostRequest{
+				MaxRT:        desiredMaxRT,
+				NeedBoost:    true,
+				NeedXWayland: needXWayland,
+			}
+			if err := d.compositor.EnsureBoost(req); err != nil {
+				d.logger.Warn("dispatcher: compositor EnsureBoost failed",
+					"max_rt", desiredMaxRT,
+					"need_xwayland", needXWayland,
+					"error", err,
+				)
 			}
 		}
 	} else if compState.Boosted {
@@ -1036,6 +1113,7 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 		d.refreshProcessWarnings(mp)
 		if mp.worker != nil {
 			st := mp.worker.Status()
+			st.DisplayProtocol = mp.displayProto
 			if len(mp.warnings) > 0 {
 				st.Warnings = slices.Clone(mp.warnings)
 			}
@@ -1069,10 +1147,14 @@ func (d *Dispatcher) buildStatus() DaemonStatus {
 func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, error) {
 	if mp, ok := d.managed[pid]; ok {
 		d.refreshProcessWarnings(mp)
+		if mp.displayProto == "" {
+			d.probeDisplayProtocol(mp, true)
+		}
 		c := mp.current
 		var ws *worker.Status
 		if mp.worker != nil {
 			st := mp.worker.Status()
+			st.DisplayProtocol = mp.displayProto
 			if len(mp.warnings) > 0 {
 				st.Warnings = slices.Clone(mp.warnings)
 			}
@@ -1084,16 +1166,17 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 			metaPtr = &cp
 		}
 		res := InspectResult{
-			PID:         pid,
-			Paused:      d.paused,
-			Identity:    mp.identity,
-			Matched:     true,
-			ProfileName: mp.profile.Name,
-			ProfileMeta: metaPtr,
-			Managed:     true,
-			Contract:    &c,
-			Worker:      ws,
-			Warnings:    slices.Clone(mp.warnings),
+			PID:             pid,
+			Paused:          d.paused,
+			Identity:        mp.identity,
+			Matched:         true,
+			ProfileName:     mp.profile.Name,
+			ProfileMeta:     metaPtr,
+			DisplayProtocol: mp.displayProto,
+			Managed:         true,
+			Contract:        &c,
+			Worker:          ws,
+			Warnings:        slices.Clone(mp.warnings),
 		}
 		if includeThreads {
 			if rows, err := d.enforcer.InspectThreads(pid, buildInspectTarget(c, d.topo)); err == nil {
@@ -1127,21 +1210,23 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 		ManualOverride:  d.manualOverrideFor(pid, prof.Name),
 	}
 	c := config.Resolve(d.cfg, prof, env)
+	proto, _ := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, pid, prof.EffectiveWayland())
 	var metaPtr *config.ProfileMeta
 	if !prof.Meta.IsEmpty() {
 		cp := prof.Meta.Clone()
 		metaPtr = &cp
 	}
 	res := InspectResult{
-		PID:         pid,
-		Paused:      d.paused,
-		Identity:    id,
-		Matched:     true,
-		ProfileName: prof.Name,
-		ProfileMeta: metaPtr,
-		Managed:     false,
-		Contract:    &c,
-		Warnings:    warns,
+		PID:             pid,
+		Paused:          d.paused,
+		Identity:        id,
+		Matched:         true,
+		ProfileName:     prof.Name,
+		ProfileMeta:     metaPtr,
+		DisplayProtocol: proto,
+		Managed:         false,
+		Contract:        &c,
+		Warnings:        warns,
 	}
 	if includeThreads {
 		if rows, err := d.enforcer.InspectThreads(pid, buildInspectTarget(c, d.topo)); err == nil {
@@ -1427,6 +1512,109 @@ func clampContractForRTWarmup(c config.Contract, prof *config.Profile, remaining
 		Reason:  fmt.Sprintf("deferring RT for %s (%dms rt_delay_ms) so native audio/RT init completes without SCHED_RESET_ON_FORK", remaining.Round(time.Millisecond), delayMS),
 	})
 	return c
+}
+
+const displayProbeMinInterval = 500 * time.Millisecond
+
+func classifyProcessDisplay(
+	proc procfs.Reader,
+	stack compositor.StackKind,
+	xwaylandPIDs []int,
+	pid int,
+	mode config.WaylandMode,
+) (config.DisplayProtocol, bool) {
+	switch stack {
+	case compositor.StackX11:
+		return config.DisplayX11, false
+	case compositor.StackWayland:
+		switch mode {
+		case config.WaylandYes:
+			return config.DisplayWayland, false
+		case config.WaylandNo:
+			return config.DisplayXWayland, true
+		default: // WaylandAuto
+			if len(xwaylandPIDs) == 0 {
+				return config.DisplayWayland, false
+			}
+			det, ok := proc.(procfs.XWaylandDetector)
+			if !ok {
+				// Reader without NETLINK_SOCK_DIAG support: fail safe so XWayland isn't starved.
+				return config.DisplayUnknown, true
+			}
+			isXWay, err := det.IsXWaylandClient(pid, xwaylandPIDs)
+			if err != nil {
+				// Kernel/permission error: fail safe so XWayland isn't starved.
+				return config.DisplayUnknown, true
+			}
+			if isXWay {
+				return config.DisplayXWayland, true
+			}
+			return config.DisplayWayland, false
+		}
+	default:
+		return config.DisplayUnknown, false
+	}
+}
+
+func (d *Dispatcher) setStaticDisplayProtocol(mp *managedProc) {
+	if mp == nil || mp.profile == nil {
+		return
+	}
+	switch d.compositorStack {
+	case compositor.StackX11:
+		mp.displayProto = config.DisplayX11
+	case compositor.StackWayland:
+		switch mp.profile.EffectiveWayland() {
+		case config.WaylandYes:
+			mp.displayProto = config.DisplayWayland
+		case config.WaylandNo:
+			mp.displayProto = config.DisplayXWayland
+		default:
+			if len(d.xwaylandPIDs) == 0 {
+				mp.displayProto = config.DisplayWayland
+			}
+		}
+	}
+}
+
+func (d *Dispatcher) probeDisplayProtocol(mp *managedProc, force bool) (changed bool, needXWayland bool) {
+	if mp == nil || mp.profile == nil {
+		return false, false
+	}
+	if d.compositorStack != compositor.StackWayland {
+		prev := mp.displayProto
+		proto, need := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mp.profile.EffectiveWayland())
+		mp.displayProto = proto
+		return proto != prev, need
+	}
+
+	mode := mp.profile.EffectiveWayland()
+	if mode == config.WaylandYes || mode == config.WaylandNo {
+		prev := mp.displayProto
+		proto, need := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mode)
+		mp.displayProto = proto
+		return proto != prev, need
+	}
+
+	// WaylandAuto: once detected as XWayland for this EXEC image, stay sticky unless Xwayland exited.
+	if mp.displayProto == config.DisplayXWayland {
+		if len(d.xwaylandPIDs) == 0 {
+			mp.displayProto = config.DisplayWayland
+			return true, false
+		}
+		return false, true
+	}
+
+	now := d.now()
+	if !force && !mp.lastDisplayProbe.IsZero() && now.Sub(mp.lastDisplayProbe) < displayProbeMinInterval {
+		return false, mp.displayProto == config.DisplayUnknown && len(d.xwaylandPIDs) > 0
+	}
+	mp.lastDisplayProbe = now
+
+	prev := mp.displayProto
+	proto, need := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mode)
+	mp.displayProto = proto
+	return proto != prev, need
 }
 
 func sortedKeys(m map[string]struct{}) []string {

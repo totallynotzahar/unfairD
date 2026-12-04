@@ -13,8 +13,9 @@
 #                     without waiting in a shared FIFO 1 queue on 4 physical P-cores.
 #       2. `gameplay` (FIFO 1, p_cores_phys): Draw, Update, Mesa GPU gdrv0, game Audio, alsa-pipewire.
 #       3. `gc`       (OTHER -15, all): .NET BGC / Finalizer / Satori GC workers (never RT, never e_cores).
-#   - Compositor automatically climbs strictly above max(RT): kwin_wayland RR 4 (+2), Xwayland RR 3 (+1)
-#     (or RR 5 / RR 4 when streaming with Sunshine at FIFO 3).
+#   - Compositor automatically climbs strictly above max(RT): kwin_wayland RR 4 (+2), and Xwayland RR 3 (+1)
+#     ONLY if osu! is detected as an XWayland client (`wayland: "auto"` via NETLINK_SOCK_DIAG; native Wayland
+#     leaves Xwayland untouched). With Sunshine at FIFO 3, Wayland climbs to RR 5 (+ Xwayland RR 4 if active).
 #   - `protected_threads` is evaluated FIRST so native PipeWire FF 83, BASS Audio RR 2, and
 #     Mesa BATCH workers remain untouched unless explicitly overridden in ../user/osu.hjson.
 #

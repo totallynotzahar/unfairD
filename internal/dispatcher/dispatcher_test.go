@@ -1839,3 +1839,369 @@ func TestDispatcher_PauseResume_RevertOrder_ProtectedAndEvents(t *testing.T) {
 		t.Fatalf("second Resume = (%+v, %v), want AlreadyInState=true", rRes2, err)
 	}
 }
+
+func writeHJSON(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+type fakeSystemWithXWayland struct {
+	*fakeSystem
+	xwayMu      sync.Mutex
+	xwayClients map[int]bool
+	xwayErr     error
+}
+
+func newFakeSystemWithXWayland(allCPUs []int) *fakeSystemWithXWayland {
+	return &fakeSystemWithXWayland{
+		fakeSystem:  newFakeSystem(allCPUs),
+		xwayClients: make(map[int]bool),
+	}
+}
+
+func (f *fakeSystemWithXWayland) setXWaylandClient(pid int, isXWay bool) {
+	f.xwayMu.Lock()
+	defer f.xwayMu.Unlock()
+	if isXWay {
+		f.xwayClients[pid] = true
+	} else {
+		delete(f.xwayClients, pid)
+	}
+}
+
+func (f *fakeSystemWithXWayland) IsXWaylandClient(targetPID int, xwaylandPIDs []int) (bool, error) {
+	f.xwayMu.Lock()
+	defer f.xwayMu.Unlock()
+	if f.xwayErr != nil {
+		return false, f.xwayErr
+	}
+	if len(xwaylandPIDs) == 0 {
+		return false, nil
+	}
+	return f.xwayClients[targetPID], nil
+}
+
+func TestSmartCompositor_NativeWaylandSkipsXWayland_AndSunshineLadder(t *testing.T) {
+	topo := testHybridTopology()
+	sys := newFakeSystemWithXWayland(topo.All)
+	// kwin_wayland (PID 100, native RR 1) + Xwayland (PID 200, OTHER 0)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 100, Comm: "kwin_wayland", Exe: "/usr/bin/kwin_wayland"},
+		[]procfs.ThreadStat{
+			{PID: 100, TID: 101, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 1, PolicyRaw: procfs.SchedRR},
+			{PID: 100, TID: 102, Comm: "kwin_dbus", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 200, Comm: "Xwayland", Exe: "/usr/bin/Xwayland"},
+		[]procfs.ThreadStat{
+			{PID: 200, TID: 201, Comm: "Xwayland", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+			{PID: 200, TID: 202, Comm: "Xwayland:sh0", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+
+	// Native Wayland osu! (PID 500) + Sunshine (PID 600); neither is an XWayland client.
+	sys.addProcess(
+		config.ProcessIdentity{PID: 500, Comm: "osu!", Exe: "/opt/osu/osu!"},
+		[]procfs.ThreadStat{
+			{PID: 500, TID: 500, Comm: "osu!", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 600, Comm: "sunshine", Exe: "/usr/bin/sunshine"},
+		[]procfs.ThreadStat{
+			{PID: 600, TID: 600, Comm: "sunshine", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+
+	dir := t.TempDir()
+	writeHJSON(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["osu", "sunshine", "csgo"]
+	  compositor: { enabled: true, scheduler: "RR", step: 2, xwayland_step: 1, max_priority: 45 }
+	}`)
+	writeHJSON(t, filepath.Join(dir, "profiles", "defaults", "osu.hjson"), `{
+	  name: "osu"
+	  wayland: "auto"
+	  worker_mode: "oneshot"
+	  match: { comm_regex: "^osu!$" }
+	  general: { scheduler: "FIFO", priority: 2, affinity: "p_cores_phys", compositor_boost: true }
+	}`)
+	writeHJSON(t, filepath.Join(dir, "profiles", "defaults", "sunshine.hjson"), `{
+	  name: "sunshine"
+	  wayland: "auto"
+	  worker_mode: "oneshot"
+	  match: { comm_regex: "^sunshine$" }
+	  general: { scheduler: "FIFO", priority: 3, affinity: "all", compositor_boost: true }
+	}`)
+	writeHJSON(t, filepath.Join(dir, "profiles", "defaults", "csgo.hjson"), `{
+	  name: "csgo"
+	  wayland: "auto"
+	  worker_mode: "oneshot"
+	  match: { comm_regex: "^csgo_linux64$" }
+	  general: { scheduler: "FIFO", priority: 1, affinity: "p_cores_phys", compositor_boost: true }
+	}`)
+
+	cfg, err := config.Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	enf := enforcer.New(sys, sys)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("performance")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		Logger:      slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- disp.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	<-disp.Ready()
+
+	// Phase 1: Only native Wayland osu! (FF 2) + Sunshine (FF 3) active:
+	// kwin_wayland MUST be RR 5, Xwayland MUST stay untouched (OTHER 0)!
+	st := comp.Status()
+	if !st.Boosted || st.XWaylandBoosted || st.CompositorPrio != 5 || st.XWaylandPrio != 0 {
+		t.Fatalf("expected Wayland-only boost RR 5 (Xwayland idle), got %+v", st)
+	}
+	thXWay, _, _ := sys.threadState(200, 201)
+	if thXWay.Scheduler != config.SchedOther {
+		t.Fatalf("Xwayland must NOT be boosted when only native Wayland clients run, got %+v", thXWay)
+	}
+
+	// Verify status exposes display_protocol == "wayland" on managed workers.
+	ds, err := disp.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	for _, m := range ds.Managed {
+		if m.DisplayProtocol != config.DisplayWayland {
+			t.Fatalf("PID %d display_protocol = %q, want wayland", m.PID, m.DisplayProtocol)
+		}
+	}
+
+	// Phase 2: XWayland csgo_linux64 (PID 700, FF 1) launches -> Xwayland climbs to RR 4 (below kwin RR 5, above Sunshine FF 3)!
+	sys.setXWaylandClient(700, true)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 700, Comm: "csgo_linux64", Exe: "/games/csgo_linux64"},
+		[]procfs.ThreadStat{
+			{PID: 700, TID: 700, Comm: "csgo_linux64", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 700, TID: 700}
+
+	waitUntil(t, 2*time.Second, "Xwayland boosted to RR 4 when csgo joins Sunshine+osu!", func() bool {
+		cs := comp.Status()
+		return cs.Boosted && cs.XWaylandBoosted && cs.CompositorPrio == 5 && cs.XWaylandPrio == 4
+	})
+	thXWay, _, _ = sys.threadState(200, 201)
+	thXWaySh, _, _ := sys.threadState(200, 202)
+	if thXWay.Scheduler != config.SchedRR || thXWay.RTPriority != 4 {
+		t.Fatalf("Xwayland main = %+v, want RR 4", thXWay)
+	}
+	if thXWaySh.Scheduler != config.SchedOther {
+		t.Fatalf("Xwayland:sh0 must stay OTHER, got %+v", thXWaySh)
+	}
+
+	// Phase 3: csgo exits while Sunshine (FF 3) + osu! (FF 2) stay running ->
+	// Xwayland MUST be restored immediately to OTHER 0 while kwin_wayland stays RR 5!
+	sys.removeProcess(700)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExit, PID: 700, TID: 700}
+
+	waitUntil(t, 2*time.Second, "Xwayland partially restored after csgo exits", func() bool {
+		cs := comp.Status()
+		return cs.Boosted && !cs.XWaylandBoosted && cs.CompositorPrio == 5 && cs.XWaylandPrio == 0
+	})
+	thXWay, _, _ = sys.threadState(200, 201)
+	thKWin, _, _ := sys.threadState(100, 101)
+	if thXWay.Scheduler != config.SchedOther || thXWay.Nice != 0 {
+		t.Fatalf("Xwayland must be restored to OTHER 0 after csgo exits, got %+v", thXWay)
+	}
+	if thKWin.Scheduler != config.SchedRR || thKWin.RTPriority != 5 {
+		t.Fatalf("kwin_wayland must remain RR 5 for Sunshine+osu!, got %+v", thKWin)
+	}
+}
+
+func TestSmartCompositor_SchedOtherGameBoostAndLazyForkDetection(t *testing.T) {
+	topo := testHybridTopology()
+	sys := newFakeSystemWithXWayland(topo.All)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 100, Comm: "kwin_wayland", Exe: "/usr/bin/kwin_wayland"},
+		[]procfs.ThreadStat{
+			{PID: 100, TID: 101, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 1, PolicyRaw: procfs.SchedRR},
+		},
+	)
+	sys.addProcess(
+		config.ProcessIdentity{PID: 200, Comm: "Xwayland", Exe: "/usr/bin/Xwayland"},
+		[]procfs.ThreadStat{
+			{PID: 200, TID: 201, Comm: "Xwayland", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+
+	dir := t.TempDir()
+	writeHJSON(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["csgo"]
+	  compositor: { enabled: true, scheduler: "RR", step: 2, xwayland_step: 1, max_priority: 45 }
+	}`)
+	writeHJSON(t, filepath.Join(dir, "profiles", "defaults", "csgo.hjson"), `{
+	  name: "csgo"
+	  wayland: "auto"
+	  worker_mode: "rolling"
+	  debounce_ms: 10
+	  resync_ms: 5000
+	  match: { comm_regex: "^csgo_linux64$" }
+	  general: { scheduler: "OTHER", nice: -15, affinity: "all", compositor_boost: true }
+	  power_plans: {
+	    power-saver: { nice: -5, compositor_boost: false }
+	  }
+	}`)
+
+	cfg, err := config.Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	enf := enforcer.New(sys, sys)
+	comp := compositor.NewManager(cfg.Compositor, sys, enf)
+	procSrc := newFakeProcSource()
+	powerSrc := newFakePowerSource("balanced")
+
+	disp, err := New(Options{
+		Config:      cfg,
+		Topology:    topo,
+		Proc:        sys,
+		Enforcer:    enf,
+		Compositor:  comp,
+		ProcSource:  procSrc,
+		PowerSource: powerSrc,
+		Logger:      slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		SelfPID:     99999,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- disp.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	<-disp.Ready()
+
+	// Step 1: csgo starts in balanced (SCHED_OTHER -15, compositor_boost: true),
+	// before opening its X11 socket (detector returns false on initial EXEC).
+	sys.addProcess(
+		config.ProcessIdentity{PID: 700, Comm: "csgo_linux64"},
+		[]procfs.ThreadStat{
+			{PID: 700, TID: 700, Comm: "csgo_linux64", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal},
+		},
+	)
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventExec, PID: 700, TID: 700}
+
+	waitUntil(t, 2*time.Second, "non-RT boost lifts kwin_wayland to RR 2 (Xwayland still idle)", func() bool {
+		cs := comp.Status()
+		return cs.Boosted && !cs.XWaylandBoosted && cs.CurrentMaxRT == 0 && cs.CompositorPrio == 2
+	})
+
+	// Step 2: csgo opens X11 socket and spawns SDL thread -> ProcEventFork re-probes and boosts Xwayland to RR 1!
+	sys.setXWaylandClient(700, true)
+	sys.addThread(700, procfs.ThreadStat{PID: 700, TID: 701, Comm: "MatQueue", Scheduler: config.SchedOther, Nice: 0, PolicyRaw: procfs.SchedNormal})
+	procSrc.ch <- sensors.ProcEvent{Kind: sensors.ProcEventFork, PID: 700, TID: 701, ParentPID: 700}
+
+	waitUntil(t, 2*time.Second, "lazy FORK probe detects XWayland and boosts Xwayland to RR 1", func() bool {
+		cs := comp.Status()
+		return cs.Boosted && cs.XWaylandBoosted && cs.CompositorPrio == 2 && cs.XWaylandPrio == 1
+	})
+	thKWin, _, _ := sys.threadState(100, 101)
+	thXWay, _, _ := sys.threadState(200, 201)
+	thGame, _, _ := sys.threadState(700, 700)
+	if thKWin.Scheduler != config.SchedRR || thKWin.RTPriority != 2 ||
+		thXWay.Scheduler != config.SchedRR || thXWay.RTPriority != 1 ||
+		thGame.Scheduler != config.SchedOther || thGame.Nice != -15 {
+		t.Fatalf("ladder mismatch: kwin=%+v xway=%+v game=%+v", thKWin, thXWay, thGame)
+	}
+
+	// Step 3: Switch to power-saver (compositor_boost: false) -> full compositor restore!
+	powerSrc.Emit("power-saver")
+	waitUntil(t, 2*time.Second, "compositor restored on power-saver", func() bool {
+		return !comp.Status().Boosted
+	})
+	thKWin, _, _ = sys.threadState(100, 101)
+	thXWay, _, _ = sys.threadState(200, 201)
+	if thKWin.Scheduler != config.SchedRR || thKWin.RTPriority != 1 || thXWay.Scheduler != config.SchedOther || thXWay.Nice != 0 {
+		t.Fatalf("expected full restore on power-saver, got kwin=%+v xway=%+v", thKWin, thXWay)
+	}
+}
+
+func TestDryRun_WaylandForceModesAndAutoDetection(t *testing.T) {
+	topo := testHybridTopology()
+	sys := newFakeSystemWithXWayland(topo.All)
+	sys.addProcess(config.ProcessIdentity{PID: 100, Comm: "kwin_wayland"}, nil)
+	sys.addProcess(config.ProcessIdentity{PID: 200, Comm: "Xwayland"}, nil)
+	// PID 300: detector says XWayland=true, but profile forces wayland: "yes" -> wayland (no XWayland boost).
+	sys.setXWaylandClient(300, true)
+	sys.addProcess(config.ProcessIdentity{PID: 300, Comm: "forced_wl"}, nil)
+	// PID 400: detector says XWayland=false, but profile forces wayland: "no" -> xwayland (boosts XWayland).
+	sys.addProcess(config.ProcessIdentity{PID: 400, Comm: "forced_x11"}, nil)
+
+	dir := t.TempDir()
+	writeHJSON(t, filepath.Join(dir, "config.hjson"), `{
+	  enabled_profiles: ["wl", "x11"]
+	}`)
+	writeHJSON(t, filepath.Join(dir, "profiles", "defaults", "wl.hjson"), `{
+	  wayland: "yes"
+	  match: { comm_regex: "^forced_wl$" }
+	  general: { scheduler: "OTHER", nice: -20, compositor_boost: true }
+	}`)
+	writeHJSON(t, filepath.Join(dir, "profiles", "defaults", "x11.hjson"), `{
+	  wayland: "no"
+	  match: { comm_regex: "^forced_x11$" }
+	  general: { scheduler: "OTHER", nice: -20, compositor_boost: true }
+	}`)
+
+	cfg, err := config.Load(filepath.Join(dir, "config.hjson"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rep, err := DryRun(cfg, sys, "balanced", 99999)
+	if err != nil {
+		t.Fatalf("DryRun: %v", err)
+	}
+	if !rep.NeedCompositorBoost || !rep.NeedXWaylandBoost || rep.DesiredMaxRT != 0 {
+		t.Fatalf("unexpected dry-run boost summary: %+v", rep)
+	}
+	if len(rep.Entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(rep.Entries))
+	}
+	if rep.Entries[0].DisplayProtocol != config.DisplayWayland {
+		t.Fatalf("forced_wl display = %q, want wayland", rep.Entries[0].DisplayProtocol)
+	}
+	if rep.Entries[1].DisplayProtocol != config.DisplayXWayland {
+		t.Fatalf("forced_x11 display = %q, want xwayland", rep.Entries[1].DisplayProtocol)
+	}
+}

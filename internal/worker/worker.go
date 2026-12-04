@@ -22,14 +22,15 @@ var ErrWorkerStopped = errors.New("worker: stopped")
 
 // Status is a thread-safe snapshot of a worker's latest state for CLI/IPC inspection.
 type Status struct {
-	PID           int                     `json:"pid"`
-	Identity      config.ProcessIdentity  `json:"identity"`
-	Contract      config.Contract         `json:"contract"`
-	ApplyCount    int64                   `json:"apply_count"`
-	LastAppliedAt time.Time               `json:"last_applied_at,omitempty"`
-	LastResult    enforcer.ApplyResult    `json:"last_result"`
-	LastErr       string                  `json:"last_err,omitempty"`
-	Warnings      []config.ProcessWarning `json:"warnings,omitempty"`
+	PID             int                     `json:"pid"`
+	Identity        config.ProcessIdentity  `json:"identity"`
+	Contract        config.Contract         `json:"contract"`
+	DisplayProtocol config.DisplayProtocol  `json:"display_protocol,omitempty"`
+	ApplyCount      int64                   `json:"apply_count"`
+	LastAppliedAt   time.Time               `json:"last_applied_at,omitempty"`
+	LastResult      enforcer.ApplyResult    `json:"last_result"`
+	LastErr         string                  `json:"last_err,omitempty"`
+	Warnings        []config.ProcessWarning `json:"warnings,omitempty"`
 }
 
 type contractRequest struct {

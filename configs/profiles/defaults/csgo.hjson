@@ -49,19 +49,24 @@
 
   # Game baseline: main loop, MatQueue, frame job workers, 128-tick net, audio, asset streaming.
   # Kept on `affinity: all` under scx_lavd so it never collides with `gl_driver` inside a tight mask.
+  # Opt-in `compositor_boost: true` ensures Xwayland (RR 1) and kwin_wayland (RR 2) stay above
+  # the nice -15/-20 game even in `balanced` (non-RT) mode; disabled in `power-saver`.
   general: {
     scheduler: "OTHER"
     nice: -15
     affinity: "all"
+    compositor_boost: true
   }
 
   power_plans: {
     power-saver: {
       nice: -5
+      compositor_boost: false
     }
     performance: {
       nice: -20
       affinity: "all"
+      compositor_boost: true
     }
   }
 

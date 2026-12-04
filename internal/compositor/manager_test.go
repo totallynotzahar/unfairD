@@ -157,13 +157,13 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	enf := enforcer.New(env, env)
 	mgr := NewManager(defaultCompConfig(), env, enf)
 
-	// Step 1: Boost for osu! at FF 1 -> kwin_wayland RR 3, Xwayland RR 2.
-	if err := mgr.EnsureBoost(1); err != nil {
-		t.Fatalf("EnsureBoost(1): %v", err)
+	// Step 1: Boost for XWayland game at FF 1 -> kwin_wayland RR 3, Xwayland RR 2.
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 1, NeedBoost: true, NeedXWayland: true}); err != nil {
+		t.Fatalf("EnsureBoost(1, xwayland): %v", err)
 	}
 
 	st := mgr.Status()
-	if !st.Boosted || st.Stack != StackWayland || st.CompositorPrio != 3 || st.XWaylandPrio != 2 || st.BoostedTIDCount != 4 {
+	if !st.Boosted || !st.XWaylandBoosted || st.Stack != StackWayland || st.CompositorPrio != 3 || st.XWaylandPrio != 2 || st.BoostedTIDCount != 4 {
 		t.Fatalf("unexpected state after EnsureBoost(1): %+v", st)
 	}
 
@@ -182,7 +182,7 @@ func TestWaylandBoostsOnlyNativeRRThreadsAndBypassesProtectedThreads(t *testing.
 	assertThread(t, env, 102, 1023, config.SchedOther, 0, 0)
 
 	// Step 2: Ladder clamp test — RT task at priority 44 -> must clamp at 45 (below IRQ FF 50).
-	if err := mgr.EnsureBoost(44); err != nil {
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 44, NeedBoost: true, NeedXWayland: true}); err != nil {
 		t.Fatalf("EnsureBoost(44): %v", err)
 	}
 	assertThread(t, env, 101, 1010, config.SchedRR, 45, 0)
@@ -242,7 +242,7 @@ func TestX11BoostAndRestore(t *testing.T) {
 	enf := enforcer.New(env, env)
 	mgr := NewManager(defaultCompConfig(), env, enf)
 
-	if err := mgr.EnsureBoost(10); err != nil {
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 10, NeedBoost: true}); err != nil {
 		t.Fatalf("EnsureBoost(10): %v", err)
 	}
 	if mgr.Status().Stack != StackX11 {
@@ -260,6 +260,142 @@ func TestX11BoostAndRestore(t *testing.T) {
 	assertThread(t, env, 200, 2000, config.SchedOther, 0, 0)
 	assertThread(t, env, 200, 2002, config.SchedOther, 0, 0)
 	assertThread(t, env, 201, 2010, config.SchedOther, 0, -12)
+}
+
+func TestWaylandSelectiveXWaylandBoostAndPartialRestore(t *testing.T) {
+	env := &statefulMockEnv{
+		procs: []config.ProcessIdentity{
+			{PID: 101, Comm: "kwin_wayland", Exe: "/usr/bin/kwin_wayland"},
+			{PID: 102, Comm: "Xwayland", Exe: "/usr/bin/Xwayland"},
+		},
+		threads: map[int][]procfs.ThreadStat{
+			101: {
+				{PID: 101, TID: 1010, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 1},
+				{PID: 101, TID: 1011, Comm: "kwin_input", Scheduler: config.SchedRR, RTPriority: 2},
+				{PID: 101, TID: 1012, Comm: "kwin_dbus", Scheduler: config.SchedOther, Nice: 0},
+			},
+			102: {
+				{PID: 102, TID: 1020, Comm: "Xwayland", Scheduler: config.SchedOther, Nice: -12},
+				{PID: 102, TID: 1022, Comm: "Xwayland:gdrv0", Scheduler: config.SchedOther, Nice: 0},
+				{PID: 102, TID: 1023, Comm: "Xwayland:sh0", Scheduler: config.SchedOther, Nice: 0},
+			},
+		},
+	}
+
+	enf := enforcer.New(env, env)
+	mgr := NewManager(defaultCompConfig(), env, enf)
+
+	// Phase 1: Native Wayland only (osu! FF 2 + Sunshine FF 3) -> kwin_wayland RR 5, Xwayland COMPLETELY UNTOUCHED!
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 3, NeedBoost: true, NeedXWayland: false}); err != nil {
+		t.Fatalf("EnsureBoost(wayland-only): %v", err)
+	}
+	st := mgr.Status()
+	if !st.Boosted || st.XWaylandBoosted || st.CompositorPrio != 5 || st.XWaylandPrio != 0 || st.BoostedTIDCount != 2 {
+		t.Fatalf("unexpected wayland-only state: %+v", st)
+	}
+	for _, op := range env.ops {
+		if op.TID == 1020 || op.TID == 1022 || op.TID == 1023 {
+			t.Fatalf("Xwayland TID %d must NOT be touched for native Wayland workloads: %+v", op.TID, op)
+		}
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 5, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 5, 0)
+	assertThread(t, env, 102, 1020, config.SchedOther, 0, -12)
+
+	// Phase 2: XWayland game joins alongside Sunshine (MaxRT=3, NeedXWayland=true) -> kwin RR 5, Xwayland RR 4.
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 3, NeedBoost: true, NeedXWayland: true}); err != nil {
+		t.Fatalf("EnsureBoost(+xwayland): %v", err)
+	}
+	st = mgr.Status()
+	if !st.Boosted || !st.XWaylandBoosted || st.CompositorPrio != 5 || st.XWaylandPrio != 4 || st.BoostedTIDCount != 4 {
+		t.Fatalf("unexpected +xwayland state: %+v", st)
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 5, 0)
+	assertThread(t, env, 102, 1020, config.SchedRR, 4, -12)
+	assertThread(t, env, 102, 1022, config.SchedRR, 4, 0)
+	assertThread(t, env, 102, 1023, config.SchedOther, 0, 0) // shader compiler untouched
+
+	// Phase 3: XWayland game exits while Sunshine/osu! stay active -> Xwayland IMMEDIATELY restored, kwin stays RR 5!
+	env.ops = nil
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 3, NeedBoost: true, NeedXWayland: false}); err != nil {
+		t.Fatalf("EnsureBoost(partial-restore): %v", err)
+	}
+	st = mgr.Status()
+	if !st.Boosted || st.XWaylandBoosted || st.CompositorPrio != 5 || st.XWaylandPrio != 0 || st.BoostedTIDCount != 2 {
+		t.Fatalf("unexpected state after partial Xwayland restore: %+v", st)
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 5, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 5, 0)
+	assertThread(t, env, 102, 1020, config.SchedOther, 0, -12)
+	assertThread(t, env, 102, 1022, config.SchedOther, 0, 0)
+
+	// Phase 4: Full restore reverts kwin_wayland back to native RR 1 / RR 2.
+	if err := mgr.Restore(); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 1, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 2, 0)
+}
+
+func TestSchedOtherNonRTCompositorBoostAndStepDown(t *testing.T) {
+	env := &statefulMockEnv{
+		procs: []config.ProcessIdentity{
+			{PID: 101, Comm: "kwin_wayland", Exe: "/usr/bin/kwin_wayland"},
+			{PID: 102, Comm: "Xwayland", Exe: "/usr/bin/Xwayland"},
+		},
+		threads: map[int][]procfs.ThreadStat{
+			101: {
+				{PID: 101, TID: 1010, Comm: "kwin_wayland", Scheduler: config.SchedRR, RTPriority: 1},
+				{PID: 101, TID: 1011, Comm: "kwin_input", Scheduler: config.SchedRR, RTPriority: 2},
+			},
+			102: {
+				{PID: 102, TID: 1020, Comm: "Xwayland", Scheduler: config.SchedOther, Nice: 0},
+			},
+		},
+	}
+
+	enf := enforcer.New(env, env)
+	mgr := NewManager(defaultCompConfig(), env, enf)
+
+	// Non-RT XWayland game (MaxRT=0, NeedBoost=true, NeedXWayland=true):
+	// kwin_wayland RR 1 -> RR 2; native kwin_input RR 2 stays RR 2 (untouched); Xwayland OTHER 0 -> RR 1.
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 0, NeedBoost: true, NeedXWayland: true}); err != nil {
+		t.Fatalf("EnsureBoost(non-RT): %v", err)
+	}
+	st := mgr.Status()
+	if !st.Boosted || !st.XWaylandBoosted || st.CurrentMaxRT != 0 || st.CompositorPrio != 2 || st.XWaylandPrio != 1 {
+		t.Fatalf("unexpected non-RT boost state: %+v", st)
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 2, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 2, 0)
+	assertThread(t, env, 102, 1020, config.SchedRR, 1, 0)
+
+	// Step up to RT (MaxRT=1 -> kwin RR 3, Xwayland RR 2) then step back down to non-RT (MaxRT=0):
+	// kwin_input (baseline RR 2) MUST step back down from RR 3 -> RR 2 cleanly!
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 1, NeedBoost: true, NeedXWayland: true}); err != nil {
+		t.Fatalf("EnsureBoost(RT=1): %v", err)
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 3, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 3, 0)
+	assertThread(t, env, 102, 1020, config.SchedRR, 2, 0)
+
+	if err := mgr.EnsureBoost(BoostRequest{MaxRT: 0, NeedBoost: true, NeedXWayland: true}); err != nil {
+		t.Fatalf("EnsureBoost(step-down to 0): %v", err)
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 2, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 2, 0)
+	assertThread(t, env, 102, 1020, config.SchedRR, 1, 0)
+
+	// NeedBoost=false triggers clean full restore.
+	if err := mgr.EnsureBoost(BoostRequest{NeedBoost: false}); err != nil {
+		t.Fatalf("EnsureBoost(false): %v", err)
+	}
+	if mgr.Status().Boosted || mgr.Status().XWaylandBoosted {
+		t.Fatalf("expected unboosted after NeedBoost=false, got %+v", mgr.Status())
+	}
+	assertThread(t, env, 101, 1010, config.SchedRR, 1, 0)
+	assertThread(t, env, 101, 1011, config.SchedRR, 2, 0)
+	assertThread(t, env, 102, 1020, config.SchedOther, 0, 0)
 }
 
 func assertThread(t *testing.T, env *statefulMockEnv, pid, tid int, wantSched config.Scheduler, wantRT, wantNice int) {

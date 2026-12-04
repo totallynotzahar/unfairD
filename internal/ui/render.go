@@ -257,10 +257,18 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 
 	var compDesc string
 	if st.Compositor.Boosted {
-		compDesc = s.paint(ansiBold+ansiBMag, fmt.Sprintf("BOOSTED (maxRT=%d → comp RR %d, xway RR %d, %d TIDs)",
-			st.Compositor.CurrentMaxRT,
+		modeStr := fmt.Sprintf("maxRT=%d", st.Compositor.CurrentMaxRT)
+		if st.Compositor.CurrentMaxRT == 0 {
+			modeStr = "non-RT"
+		}
+		xwayStr := "xway idle"
+		if st.Compositor.XWaylandBoosted || (st.Compositor.Stack == "x11" && st.Compositor.XWaylandPrio > 0) {
+			xwayStr = fmt.Sprintf("xway RR %d", st.Compositor.XWaylandPrio)
+		}
+		compDesc = s.paint(ansiBold+ansiBMag, fmt.Sprintf("BOOSTED (%s → comp RR %d, %s, %d TIDs)",
+			modeStr,
 			st.Compositor.CompositorPrio,
-			st.Compositor.XWaylandPrio,
+			xwayStr,
 			st.Compositor.BoostedTIDCount,
 		))
 	} else {
@@ -311,12 +319,14 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 			if hasProcessWarning(proc.Warnings, config.WarnGamemodeDetected) {
 				gamemodeTag = " " + s.paint(ansiBold+ansiBYellow, "[!gamemoded]")
 			}
-			header := fmt.Sprintf("%s %-6d  %s  %s %s%s%s%s",
+			displayTag := formatDisplayBadge(s, proc.DisplayProtocol)
+			header := fmt.Sprintf("%s %-6d  %s  %s %s%s%s%s%s",
 				s.dim("PID"),
 				proc.PID,
 				s.bold(truncate(proc.Identity.Comm, 18)),
 				s.cyan("["+proc.Contract.ProfileName+"]"),
 				s.dim("("+string(proc.Contract.WorkerMode)+")"),
+				displayTag,
 				rtTag,
 				warmupTag,
 				gamemodeTag,
@@ -363,6 +373,19 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 	s.boxBottom(w)
 
 	renderWarningsBox(w, st.Warnings, s)
+}
+
+func formatDisplayBadge(s styler, proto config.DisplayProtocol) string {
+	switch proto {
+	case config.DisplayXWayland:
+		return " " + s.yellow("[xwayland]")
+	case config.DisplayWayland:
+		return " " + s.dim("[wayland]")
+	case config.DisplayX11:
+		return " " + s.dim("[x11]")
+	default:
+		return ""
+	}
 }
 
 func formatGroupKindBadge(s styler, kind string) string {
@@ -414,10 +437,23 @@ func RenderInspect(w io.Writer, res dispatcher.InspectResult, opts Options) {
 		s.dim("Managed:"), formatBoolBadge(s, res.Managed),
 	))
 	if res.Contract != nil {
+		dispStr := "unknown"
+		if res.DisplayProtocol != "" {
+			dispStr = string(res.DisplayProtocol)
+		}
+		wlMode := res.Contract.Wayland
+		if wlMode == "" {
+			wlMode = config.WaylandAuto
+		}
 		s.boxLine(w, fmt.Sprintf("%-12s %s   %s %s   %s %d",
 			s.dim("Baseline:"), s.policyBadge(res.Contract.Policy().String()),
 			s.dim("Mode:"), s.bold(string(res.Contract.WorkerMode)),
 			s.dim("MaxBoostRT:"), res.Contract.MaxBoostedRT(),
+		))
+		s.boxLine(w, fmt.Sprintf("%-12s %s (%s=%s)   %s %s",
+			s.dim("Display:"), s.bold(dispStr),
+			s.dim("wayland"), s.dim(string(wlMode)),
+			s.dim("CompBoost:"), formatBoolBadge(s, res.Contract.NeedsCompositorBoost()),
 		))
 	}
 	s.boxBottom(w)
@@ -557,9 +593,17 @@ func RenderDryRun(w io.Writer, cfgPath string, activeProfiles int, report dispat
 	s.boxTop(w, "unfairD  •  DRY-RUN (READ-ONLY)")
 	s.boxLine(w, fmt.Sprintf("%-16s %s (%d active profiles)", s.dim("Config:"), truncate(cfgPath, s.width-44), activeProfiles))
 	s.boxLine(w, fmt.Sprintf("%-16s %s", s.dim("Power Plan:"), s.powerBadge(report.PowerProfile, report.PowerProfilesEnabled)))
-	s.boxLine(w, fmt.Sprintf("%-16s %s    %s %d    %s %d",
+	boostDesc := "idle"
+	if report.NeedCompositorBoost {
+		if report.NeedXWaylandBoost {
+			boostDesc = fmt.Sprintf("active (maxRT=%d, +Xwayland)", report.DesiredMaxRT)
+		} else {
+			boostDesc = fmt.Sprintf("active (maxRT=%d, Wayland only)", report.DesiredMaxRT)
+		}
+	}
+	s.boxLine(w, fmt.Sprintf("%-16s %s    %s %s    %s %d",
 		s.dim("Compositor:"), s.bold(report.CompositorStack),
-		s.dim("DesiredMaxRT:"), report.DesiredMaxRT,
+		s.dim("Boost:"), s.bold(boostDesc),
 		s.dim("Matched:"), len(report.Entries),
 	))
 	tagsStr := s.dim("none")
@@ -579,11 +623,13 @@ func RenderDryRun(w io.Writer, cfgPath string, activeProfiles int, report dispat
 			if hasProcessWarning(entry.Warnings, config.WarnGamemodeDetected) {
 				gamemodeTag = " " + s.paint(ansiBold+ansiBYellow, "[!gamemoded]")
 			}
-			s.boxLine(w, fmt.Sprintf("%s %-6d  %s  %s  %s  %s%s",
+			displayTag := formatDisplayBadge(s, entry.DisplayProtocol)
+			s.boxLine(w, fmt.Sprintf("%s %-6d  %s  %s  %s%s  %s%s",
 				s.dim("PID"), entry.PID,
 				s.bold(truncate(entry.Identity.Comm, 18)),
 				s.cyan("["+entry.Contract.ProfileName+"]"),
 				s.dim("("+string(entry.Contract.WorkerMode)+")"),
+				displayTag,
 				s.policyBadge(entry.Contract.Policy().String()),
 				gamemodeTag,
 			))
@@ -661,8 +707,8 @@ func RenderProfileShow(w io.Writer, prof *config.Profile, opts Options) {
 	}
 	s.boxLine(w, fmt.Sprintf("%-14s %s", s.dim("Default file:"), truncate(emptyOrNone(prof.DefaultFile), s.width-20)))
 	s.boxLine(w, fmt.Sprintf("%-14s %s", s.dim("User file:"), truncate(emptyOrNone(prof.UserFile), s.width-20)))
-	s.boxLine(w, fmt.Sprintf("%-14s %s (debounce=%dms, resync=%dms, rt_delay=%dms)",
-		s.dim("Worker:"), s.bold(string(prof.WorkerMode)), prof.DebounceMS, prof.ResyncMS, prof.RTDelayMS))
+	s.boxLine(w, fmt.Sprintf("%-14s %s (debounce=%dms, resync=%dms, rt_delay=%dms, wayland=%s)",
+		s.dim("Worker:"), s.bold(string(prof.WorkerMode)), prof.DebounceMS, prof.ResyncMS, prof.RTDelayMS, prof.EffectiveWayland()))
 	tags := "none"
 	if len(prof.Tags) > 0 {
 		tags = strings.Join(prof.Tags, ", ")

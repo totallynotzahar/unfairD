@@ -795,6 +795,43 @@ type MatchSpec struct {
 	excludeRe *regexp.Regexp
 }
 
+// WaylandMode controls how unfairD classifies a profile's display protocol on a Wayland stack
+// when deciding whether Xwayland needs to be included in compositor boost.
+type WaylandMode string
+
+const (
+	// WaylandAuto detects per-process XWayland usage dynamically via NETLINK_SOCK_DIAG.
+	WaylandAuto WaylandMode = "auto"
+	// WaylandYes declares the application as native Wayland (never boosts Xwayland for this profile).
+	WaylandYes WaylandMode = "yes"
+	// WaylandNo declares the application as X11/XWayland (always includes Xwayland when boosted).
+	WaylandNo WaylandMode = "no"
+)
+
+// DisplayProtocol describes the resolved graphical session protocol of a process.
+type DisplayProtocol string
+
+const (
+	DisplayUnknown  DisplayProtocol = ""
+	DisplayWayland  DisplayProtocol = "wayland"
+	DisplayXWayland DisplayProtocol = "xwayland"
+	DisplayX11      DisplayProtocol = "x11"
+)
+
+// NormalizeWaylandMode validates and normalizes a wayland mode string ("auto", "yes", "no").
+func NormalizeWaylandMode(raw string) (WaylandMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(WaylandAuto):
+		return WaylandAuto, nil
+	case string(WaylandYes), "true":
+		return WaylandYes, nil
+	case string(WaylandNo), "false":
+		return WaylandNo, nil
+	default:
+		return "", fmt.Errorf("unknown wayland mode %q (expected auto, yes, or no)", raw)
+	}
+}
+
 // ProfileRisk classifies the operational scheduling risk level of a profile
 // for CLI inspection, doc generation, and future GUI views.
 type ProfileRisk string
@@ -866,6 +903,7 @@ type Profile struct {
 	DebounceMS       int               `json:"debounce_ms,omitempty"`
 	ResyncMS         int               `json:"resync_ms,omitempty"`
 	RTDelayMS        int               `json:"rt_delay_ms,omitempty"`
+	Wayland          WaylandMode       `json:"wayland,omitempty"`
 	AnanicySync      *bool             `json:"ananicy_sync,omitempty"`
 	AnanicyNames     []string          `json:"ananicy_names,omitempty"`
 	Match            MatchSpec         `json:"match"`
@@ -876,6 +914,14 @@ type Profile struct {
 	Overrides        []OverrideRule    `json:"overrides,omitempty"`
 	FieldSources     map[string]string `json:"field_sources,omitempty"`
 	Warnings         []ConfigWarning   `json:"warnings,omitempty"`
+}
+
+// EffectiveWayland returns the profile's display protocol mode (defaults to WaylandAuto).
+func (p *Profile) EffectiveWayland() WaylandMode {
+	if p == nil || p.Wayland == "" {
+		return WaylandAuto
+	}
+	return p.Wayland
 }
 
 // IsEnabled reports whether the profile is active (defaults to true).
