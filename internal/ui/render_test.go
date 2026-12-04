@@ -237,3 +237,56 @@ func TestRenderPausedStatusMetaAndDoctor(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderStatusCompositorAndXWaylandModes(t *testing.T) {
+	var buf bytes.Buffer
+
+	// 1. Native Wayland RT boost: Wayland boosted, XWayland explicitly OFF (untouched).
+	RenderStatus(&buf, dispatcher.DaemonStatus{
+		PowerProfile:         "performance",
+		PowerProfilesEnabled: true,
+		CompositorStack:      "wayland",
+		Compositor: compositor.State{
+			Enabled:            true,
+			Boosted:            true,
+			XWaylandBoosted:    false,
+			Stack:              compositor.StackWayland,
+			Scheduler:          config.SchedRR,
+			CurrentMaxRT:       3,
+			CompositorPrio:     5,
+			CompositorTIDCount: 3,
+			BoostedTIDCount:    3,
+		},
+	}, "0.1.0", Options{Color: false, Width: 96})
+	for _, want := range []string{"Compositor:", "BOOSTED (maxRT=3 → RR 5, 3 TIDs)", "XWayland:", "OFF (untouched"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("Wayland-only status missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	// 2. Non-RT SCHED_OTHER XWayland game boost: Wayland RR 2 + XWayland RR 1.
+	buf.Reset()
+	RenderStatus(&buf, dispatcher.DaemonStatus{
+		PowerProfile:         "balanced",
+		PowerProfilesEnabled: true,
+		CompositorStack:      "wayland",
+		Compositor: compositor.State{
+			Enabled:            true,
+			Boosted:            true,
+			XWaylandBoosted:    true,
+			Stack:              compositor.StackWayland,
+			Scheduler:          config.SchedRR,
+			CurrentMaxRT:       0,
+			CompositorPrio:     2,
+			XWaylandPrio:       1,
+			CompositorTIDCount: 3,
+			XWaylandTIDCount:   2,
+			BoostedTIDCount:    5,
+		},
+	}, "0.1.0", Options{Color: false, Width: 96})
+	for _, want := range []string{"BOOSTED (non-RT → RR 2, 3 TIDs)", "XWayland:", "BOOSTED (RR 1, 2 TIDs)"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("non-RT XWayland status missing %q:\n%s", want, buf.String())
+		}
+	}
+}

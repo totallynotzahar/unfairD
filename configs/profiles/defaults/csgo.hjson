@@ -42,6 +42,9 @@
   # Warm-up window on fresh EXEC before promoting gl_driver to FIFO 1.
   rt_delay_ms: 5000
 
+  # Native Linux CS:GO (Source 1) does not support native Wayland and runs under X11/XWayland.
+  wayland: "no"
+
   match: {
     comm_regex: "^csgo_linux64$"
     exclude_cmdline_regex: "(crashpad|unfaird)"

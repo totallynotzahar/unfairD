@@ -78,8 +78,8 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	//   - thread_rules[input]: OTHER -5 (power-saver), OTHER -20 (balanced), FIFO 2 p_cores_phys comp_boost=true (performance)
 	//   - thread_rules[gameplay]: OTHER -5 (power-saver), OTHER -20 (balanced), FIFO 1 p_cores_phys comp_boost=true (performance)
 	//   - thread_rules[gc]: OTHER -5 (power-saver), OTHER -15 all (balanced/performance; NEVER RT)
-	if osu.RTDelayMS != 5000 {
-		t.Fatalf("osu rt_delay_ms = %d, want 5000", osu.RTDelayMS)
+	if osu.RTDelayMS != 5000 || osu.EffectiveWayland() != config.WaylandAuto {
+		t.Fatalf("osu rt_delay_ms=%d wayland=%q, want 5000 / auto", osu.RTDelayMS, osu.EffectiveWayland())
 	}
 	c := config.Resolve(cfg, osu, powerSaver)
 	if c.Scheduler != config.SchedOther || c.Nice != 0 || c.Affinity != topology.RoleAll || c.HasRT() {
@@ -121,6 +121,9 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 	//   - baseline: OTHER -5 (power-saver), OTHER -15 all (balanced), OTHER -20 all (performance)
 	//   - thread_rules[gl_driver]: OTHER -5 (power-saver), OTHER -20 all (balanced), FIFO 1 p_cores_phys comp_boost=true (performance)
 	//   - thread_rules[shaders] & [background]: OTHER 0 all across all power plans
+	if csgo.EffectiveWayland() != config.WaylandNo {
+		t.Fatalf("csgo wayland = %q, want %q", csgo.EffectiveWayland(), config.WaylandNo)
+	}
 	if len(csgo.ThreadRules) != 3 || csgo.ThreadRules[0].Name != "gl_driver" || csgo.ThreadRules[1].Name != "shaders" || csgo.ThreadRules[2].Name != "background" {
 		t.Fatalf("csgo thread_rules = %+v, want [gl_driver, shaders, background]", csgo.ThreadRules)
 	}

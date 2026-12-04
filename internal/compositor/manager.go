@@ -82,14 +82,17 @@ type BoostRequest struct {
 
 // State is a read-only status snapshot exposed to CLI/IPC.
 type State struct {
-	Enabled         bool      `json:"enabled"`
-	Boosted         bool      `json:"boosted"`
-	XWaylandBoosted bool      `json:"xwayland_boosted"`
-	Stack           StackKind `json:"stack"`
-	CurrentMaxRT    int       `json:"current_max_rt"`
-	CompositorPrio  int       `json:"compositor_prio"`
-	XWaylandPrio    int       `json:"xwayland_prio"`
-	BoostedTIDCount int       `json:"boosted_tid_count"`
+	Enabled            bool             `json:"enabled"`
+	Boosted            bool             `json:"boosted"`
+	XWaylandBoosted    bool             `json:"xwayland_boosted"`
+	Stack              StackKind        `json:"stack"`
+	Scheduler          config.Scheduler `json:"scheduler,omitempty"`
+	CurrentMaxRT       int              `json:"current_max_rt"`
+	CompositorPrio     int              `json:"compositor_prio"`
+	XWaylandPrio       int              `json:"xwayland_prio"`
+	CompositorTIDCount int              `json:"compositor_tid_count,omitempty"`
+	XWaylandTIDCount   int              `json:"xwayland_tid_count,omitempty"`
+	BoostedTIDCount    int              `json:"boosted_tid_count"`
 }
 
 // DetectStack inspects a process list and identifies Wayland (kwin_wayland + Xwayland)
@@ -203,15 +206,32 @@ func (m *Manager) UpdateConfig(cfg config.CompositorConfig) {
 func (m *Manager) Status() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	sched := m.cfg.Scheduler
+	if sched == "" {
+		sched = config.SchedRR
+	}
+	compTIDs := 0
+	xwayTIDs := 0
+	for _, snap := range m.snapshots {
+		switch snap.Role {
+		case RoleKWinWayland, RoleXorg:
+			compTIDs++
+		case RoleXWayland, RoleKWinX11:
+			xwayTIDs++
+		}
+	}
 	return State{
-		Enabled:         m.cfg.IsEnabled(),
-		Boosted:         m.boosted,
-		XWaylandBoosted: m.xwayBoosted,
-		Stack:           m.lastStack,
-		CurrentMaxRT:    m.currentMaxRT,
-		CompositorPrio:  m.compPrio,
-		XWaylandPrio:    m.xwayPrio,
-		BoostedTIDCount: len(m.snapshots),
+		Enabled:            m.cfg.IsEnabled(),
+		Boosted:            m.boosted,
+		XWaylandBoosted:    m.xwayBoosted,
+		Stack:              m.lastStack,
+		Scheduler:          sched,
+		CurrentMaxRT:       m.currentMaxRT,
+		CompositorPrio:     m.compPrio,
+		XWaylandPrio:       m.xwayPrio,
+		CompositorTIDCount: compTIDs,
+		XWaylandTIDCount:   xwayTIDs,
+		BoostedTIDCount:    len(m.snapshots),
 	}
 }
 

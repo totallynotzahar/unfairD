@@ -255,30 +255,11 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 		s.dim(time.Now().Format("15:04:05")),
 	))
 
-	var compDesc string
-	if st.Compositor.Boosted {
-		modeStr := fmt.Sprintf("maxRT=%d", st.Compositor.CurrentMaxRT)
-		if st.Compositor.CurrentMaxRT == 0 {
-			modeStr = "non-RT"
-		}
-		xwayStr := "xway idle"
-		if st.Compositor.XWaylandBoosted || (st.Compositor.Stack == "x11" && st.Compositor.XWaylandPrio > 0) {
-			xwayStr = fmt.Sprintf("xway RR %d", st.Compositor.XWaylandPrio)
-		}
-		compDesc = s.paint(ansiBold+ansiBMag, fmt.Sprintf("BOOSTED (%s → comp RR %d, %s, %d TIDs)",
-			modeStr,
-			st.Compositor.CompositorPrio,
-			xwayStr,
-			st.Compositor.BoostedTIDCount,
-		))
-	} else {
-		compDesc = s.green("IDLE (native priorities)")
+	compLine, xwayLine := formatCompositorStatusLines(s, st)
+	s.boxLine(w, fmt.Sprintf("%-14s %s", s.dim("Compositor:"), compLine))
+	if xwayLine != "" {
+		s.boxLine(w, fmt.Sprintf("%-14s %s", s.dim("XWayland:"), xwayLine))
 	}
-	s.boxLine(w, fmt.Sprintf("%-14s %s  %s",
-		s.dim("Compositor:"),
-		s.bold(st.CompositorStack),
-		compDesc,
-	))
 
 	tagsStr := s.dim("none")
 	if len(st.ActiveTags) > 0 {
@@ -373,6 +354,83 @@ func RenderStatus(w io.Writer, st dispatcher.DaemonStatus, version string, opts 
 	s.boxBottom(w)
 
 	renderWarningsBox(w, st.Warnings, s)
+}
+
+func formatCompositorStatusLines(s styler, st dispatcher.DaemonStatus) (compLine, xwayLine string) {
+	stack := st.CompositorStack
+	if stack == "" {
+		stack = string(st.Compositor.Stack)
+	}
+	if stack == "" {
+		stack = "none"
+	}
+
+	sched := st.Compositor.Scheduler
+	if sched == "" {
+		sched = config.SchedRR
+	}
+
+	if !st.Compositor.Boosted {
+		compLine = fmt.Sprintf("%s  %s", s.bold(stack), s.green("IDLE (native priorities)"))
+		if stack == "wayland" {
+			xwayLine = s.dim("OFF (native priorities)")
+		}
+		return compLine, xwayLine
+	}
+
+	modeStr := fmt.Sprintf("maxRT=%d", st.Compositor.CurrentMaxRT)
+	if st.Compositor.CurrentMaxRT == 0 {
+		modeStr = "non-RT"
+	}
+
+	compTIDs := st.Compositor.CompositorTIDCount
+	if compTIDs == 0 && !st.Compositor.XWaylandBoosted {
+		compTIDs = st.Compositor.BoostedTIDCount
+	}
+	compCountStr := ""
+	if compTIDs > 0 {
+		compCountStr = fmt.Sprintf(", %d TIDs", compTIDs)
+	}
+
+	switch stack {
+	case "wayland":
+		compLine = fmt.Sprintf("%s  %s",
+			s.bold(stack),
+			s.paint(ansiBold+ansiBMag, fmt.Sprintf("BOOSTED (%s → %s %d%s)",
+				modeStr, sched, st.Compositor.CompositorPrio, compCountStr,
+			)),
+		)
+		if st.Compositor.XWaylandBoosted {
+			xwayCountStr := ""
+			if st.Compositor.XWaylandTIDCount > 0 {
+				xwayCountStr = fmt.Sprintf(", %d TIDs", st.Compositor.XWaylandTIDCount)
+			}
+			xwayLine = s.paint(ansiBold+ansiBYellow, fmt.Sprintf("BOOSTED (%s %d%s)",
+				sched, st.Compositor.XWaylandPrio, xwayCountStr,
+			))
+		} else {
+			xwayLine = s.green("OFF (untouched — native Wayland only)")
+		}
+	case "x11":
+		extra := ""
+		if st.Compositor.XWaylandPrio > 0 {
+			extra = fmt.Sprintf(", kwin_x11 %s %d", sched, st.Compositor.XWaylandPrio)
+		}
+		compLine = fmt.Sprintf("%s  %s",
+			s.bold(stack),
+			s.paint(ansiBold+ansiBMag, fmt.Sprintf("BOOSTED (%s → Xorg %s %d%s, %d TIDs)",
+				modeStr, sched, st.Compositor.CompositorPrio, extra, st.Compositor.BoostedTIDCount,
+			)),
+		)
+	default:
+		compLine = fmt.Sprintf("%s  %s",
+			s.bold(stack),
+			s.paint(ansiBold+ansiBMag, fmt.Sprintf("BOOSTED (%s → %s %d, %d TIDs)",
+				modeStr, sched, st.Compositor.CompositorPrio, st.Compositor.BoostedTIDCount,
+			)),
+		)
+	}
+	return compLine, xwayLine
 }
 
 func formatDisplayBadge(s styler, proto config.DisplayProtocol) string {
