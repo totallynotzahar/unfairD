@@ -56,18 +56,35 @@ cp "${SCRIPT_DIR}/PKGBUILD" "${SCRIPT_DIR}/unfaird.install" "${STAGE_DIR}/"
 echo "==> Building Arch package via makepkg"
 (
   cd "${STAGE_DIR}"
-  if [ "${PKG_ONLY}" = true ]; then
-    makepkg -sf --noconfirm
-  else
-    makepkg -sfi
-  fi
+  makepkg -sf --noconfirm
 )
+
+mapfile -t BUILT_PKGS < <(
+  cd "${STAGE_DIR}"
+  for p in $(makepkg --packagelist); do
+    if [ -f "${p}" ]; then
+      printf '%s\n' "${p}"
+    fi
+  done
+)
+if [ "${#BUILT_PKGS[@]}" -eq 0 ]; then
+  echo "error: makepkg did not produce any package files in ${STAGE_DIR}" >&2
+  exit 1
+fi
 
 if [ "${PKG_ONLY}" = true ]; then
   echo "==> Built package(s):"
-  ls -lh "${STAGE_DIR}"/*.pkg.tar.*
+  ls -lh "${BUILT_PKGS[@]}"
   exit 0
 fi
+
+WAS_ACTIVE=false
+if systemctl is-active --quiet unfaird.service 2>/dev/null; then
+  WAS_ACTIVE=true
+fi
+
+echo "==> Installing Arch package via pacman"
+sudo pacman -U "${BUILT_PKGS[@]}"
 
 if [ "${NO_ENABLE}" = true ]; then
   exit 0
@@ -78,12 +95,16 @@ if ! id -nG "${USER}" | tr ' ' '\n' | grep -qx 'unfaird'; then
   sudo usermod -aG unfaird "${USER}"
 fi
 
-echo "==> Enabling and starting unfaird.service (also syncs /etc/ananicy.d/ overrides if present)"
-sudo systemctl daemon-reload
-if systemctl is-active --quiet unfaird.service 2>/dev/null; then
-  sudo systemctl restart unfaird.service
+if [ "${WAS_ACTIVE}" = true ] && systemctl is-active --quiet unfaird.service 2>/dev/null; then
+  echo "==> unfaird.service already reloaded and restarted by package upgrade"
 else
-  sudo systemctl enable --now unfaird.service
+  echo "==> Enabling and starting unfaird.service (also syncs /etc/ananicy.d/ overrides if present)"
+  sudo systemctl daemon-reload
+  if systemctl is-active --quiet unfaird.service 2>/dev/null; then
+    sudo systemctl restart unfaird.service
+  else
+    sudo systemctl enable --now unfaird.service
+  fi
 fi
 
 echo "==> Waiting for /run/unfaird/control.sock..."
@@ -95,4 +116,8 @@ for _ in $(seq 1 30); do
 done
 
 echo "==> Live unfairD status:"
-sudo unfaird status || { sleep 0.3; sudo unfaird status; }
+if [ -r /run/unfaird/control.sock ] && [ -w /run/unfaird/control.sock ]; then
+  unfaird status || { sleep 0.3; unfaird status; }
+else
+  sudo unfaird status || { sleep 0.3; sudo unfaird status; }
+fi

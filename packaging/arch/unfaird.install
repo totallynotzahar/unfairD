@@ -21,8 +21,9 @@ post_upgrade() {
     /usr/bin/unfaird ananicy sync --config /etc/unfaird/config.hjson --quiet-if-absent || true
   fi
   if systemctl is-active --quiet unfaird.service 2>/dev/null; then
-    echo "==> unfaird.service is running. Restart it to load the new binary:"
-    echo "    sudo systemctl restart unfaird.service"
+    echo "==> Reloading systemd and restarting unfaird.service to apply package update..."
+    systemctl daemon-reload || true
+    systemctl restart unfaird.service || true
   fi
 }
 
