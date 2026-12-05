@@ -171,17 +171,74 @@ func TestSampleConfigs_LoadAndResolvePolicies(t *testing.T) {
 		t.Fatalf("minecraft power-saver = %+v", c)
 	}
 
-	// vpn: oneshot, OTHER -15 all idle; capped to OTHER -10 when game/streaming active
+	// Verify orthogonal network_sensitive tagging across shipped games.
+	if slices.Contains(osu.Tags, "network_sensitive") {
+		t.Fatalf("osu tags = %v, should remain offline (no network_sensitive)", osu.Tags)
+	}
+	if !slices.Contains(mc.Tags, "game") || !slices.Contains(mc.Tags, "network_sensitive") {
+		t.Fatalf("minecraft tags = %v, want [game, network_sensitive]", mc.Tags)
+	}
+	if !slices.Contains(csgo.Tags, "game") || !slices.Contains(csgo.Tags, "network_sensitive") {
+		t.Fatalf("csgo tags = %v, want game + network_sensitive", csgo.Tags)
+	}
+
+	// vpn: oneshot, OTHER -15 all idle (-5 in power-saver);
+	//   - offline game/streaming only (no network_sensitive) -> capped to OTHER -10 (-5 in power-saver)
+	//   - network_sensitive active (e.g. minecraft/csgo, alone or alongside osu!/streaming) -> boosted to OTHER -18
+	//   - power-saver always caps VPN to -5 even when network_sensitive is active
+	//   - sensors.power_profiles.enabled=false still boosts to -18 when network_sensitive is active
 	if vpn.WorkerMode != config.WorkerOneshot {
 		t.Fatalf("vpn worker_mode = %q, want oneshot", vpn.WorkerMode)
 	}
 	c = config.Resolve(cfg, vpn, balanced)
+	if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll || c.HasRT() {
+		t.Fatalf("vpn idle (balanced) = %+v, want OTHER -15 all", c)
+	}
+	c = config.Resolve(cfg, vpn, perf)
 	if c.Scheduler != config.SchedOther || c.Nice != -15 || c.Affinity != topology.RoleAll {
-		t.Fatalf("vpn idle = %+v", c)
+		t.Fatalf("vpn idle (performance) = %+v, want OTHER -15 all", c)
+	}
+	c = config.Resolve(cfg, vpn, powerSaver)
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll {
+		t.Fatalf("vpn idle (power-saver) = %+v, want OTHER -5 all", c)
 	}
 	c = config.Resolve(cfg, vpn, perfGaming)
 	if c.Scheduler != config.SchedOther || c.Nice != -10 || c.Affinity != topology.RoleAll {
-		t.Fatalf("vpn while gaming/streaming = %+v", c)
+		t.Fatalf("vpn while offline gaming/streaming = %+v, want OTHER -10 all", c)
+	}
+	powerSaverOfflineGame := config.EnvContext{
+		PowerProfile:    "power-saver",
+		CompositorStack: "wayland",
+		ActiveTags:      map[string]struct{}{"game": {}, "rt_sensitive": {}},
+	}
+	c = config.Resolve(cfg, vpn, powerSaverOfflineGame)
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll {
+		t.Fatalf("vpn while offline game in power-saver = %+v, want OTHER -5 all", c)
+	}
+
+	netTags := map[string]struct{}{"game": {}, "network_sensitive": {}}
+	for _, plan := range []string{"balanced", "performance"} {
+		env := config.EnvContext{PowerProfile: plan, CompositorStack: "wayland", ActiveTags: netTags}
+		c = config.Resolve(cfg, vpn, env)
+		if c.Scheduler != config.SchedOther || c.Nice != -18 || c.Affinity != topology.RoleAll || c.HasRT() || c.CompositorBoost {
+			t.Fatalf("vpn while network_sensitive (%s) = %+v, want OTHER -18 all (no RT/comp_boost)", plan, c)
+		}
+	}
+	mixedTags := map[string]struct{}{"game": {}, "streaming": {}, "rt_sensitive": {}, "network_sensitive": {}}
+	c = config.Resolve(cfg, vpn, config.EnvContext{PowerProfile: "performance", CompositorStack: "wayland", ActiveTags: mixedTags})
+	if c.Scheduler != config.SchedOther || c.Nice != -18 || c.Affinity != topology.RoleAll {
+		t.Fatalf("vpn while mixed osu+csgo+streaming = %+v, want OTHER -18 all (network_sensitive wins)", c)
+	}
+	c = config.Resolve(cfg, vpn, config.EnvContext{PowerProfile: "power-saver", CompositorStack: "wayland", ActiveTags: netTags})
+	if c.Scheduler != config.SchedOther || c.Nice != -5 || c.Affinity != topology.RoleAll {
+		t.Fatalf("vpn while network_sensitive in power-saver = %+v, want OTHER -5 all (capped on battery)", c)
+	}
+	cfgNoPPD := *cfg
+	disabled := false
+	cfgNoPPD.Sensors.PowerProfiles.Enabled = &disabled
+	c = config.Resolve(&cfgNoPPD, vpn, config.EnvContext{PowerProfile: "power-saver", CompositorStack: "wayland", ActiveTags: netTags})
+	if c.Scheduler != config.SchedOther || c.Nice != -18 || c.Affinity != topology.RoleAll {
+		t.Fatalf("vpn while network_sensitive with power_profiles disabled = %+v, want OTHER -18 all", c)
 	}
 
 	// moonlight: OTHER -15 all

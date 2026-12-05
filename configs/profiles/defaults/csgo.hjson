@@ -30,11 +30,12 @@
     caveats: [
       "Targets native Linux csgo_linux64 (Source 1), not CS2 (cs2)."
       "Do not wrap with gamemoderun (conflicts with affinity and revert)."
+      "Tagged 'network_sensitive' so the default vpn profile boosts tunnel daemons to nice -18 while CS:GO is active."
     ]
     risk: "medium"
   }
   priority_order: 100
-  tags: ["game", "rt_sensitive"]
+  tags: ["game", "network_sensitive", "rt_sensitive"]
   worker_mode: "rolling"
   debounce_ms: 100
   resync_ms: 1000

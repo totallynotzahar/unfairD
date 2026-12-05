@@ -13,11 +13,12 @@
     ]
     caveats: [
       "Matches java processes whose cmdline contains minecraft/lwjgl/prismlauncher; skips gradle, maven, and javac."
+      "Tagged 'network_sensitive' so the default vpn profile boosts tunnel daemons to nice -18 instead of capping them to -10."
     ]
     risk: "low"
   }
   priority_order: 60
-  tags: ["game"]
+  tags: ["game", "network_sensitive"]
   worker_mode: "rolling"
   debounce_ms: 150
   resync_ms: 1500

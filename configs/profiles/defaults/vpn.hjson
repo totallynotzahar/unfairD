@@ -1,19 +1,25 @@
 # Recommended default profile for VPN tunnel daemons (sing-box / xray)
 # Package-managed template — do not edit directly; override individual fields in ../user/vpn.hjson.
 #
-# Oneshot worker: NICE -15 normally, automatically capped to NICE -10 while any
-# "game" or "streaming" workload is active, and -5 in power-saver.
+# Oneshot worker (strictly SCHED_OTHER, never RT):
+#   - Idle: NICE -15 (`power-saver`: -5).
+#   - Network-sensitive workload active (tag `network_sensitive`, e.g. Minecraft / CS:GO):
+#     boosted to NICE -18 across all cores so userspace VPN forwarding does not starve
+#     beneath online games (still capped to -5 in `power-saver`).
+#   - Offline `game` or `streaming` only (without `network_sensitive`, e.g. osu! / Sunshine):
+#     automatically capped to NICE -10.
 {
   name: "vpn"
   description: "VPN tunnel daemons (sing-box / xray)"
   meta: {
-    summary: "Keeps VPN tunnel daemons responsive at SCHED_OTHER nice -15 when idle and automatically caps them to nice -10 while any game or streaming profile is active."
-    why: "Prevents encrypted tunnel encryption/routing bursts from preempting games or streams while still prioritizing network traffic over heavy background tasks."
+    summary: "Keeps VPN tunnel daemons at SCHED_OTHER nice -15 when idle, boosts them to nice -18 during network-sensitive workloads (online games), and caps them to nice -10 during offline games or streaming."
+    why: "Prevents userspace VPN packet forwarding from starving beneath high-priority online games (reducing ping spikes and jitter) without entering RT, while yielding to offline games and streams."
     tested_on: [
       "ASUS Vivobook S 16 (Core 5 210H, CachyOS, scx_lavd, sing-box)"
     ]
     caveats: [
-      "Runs in oneshot mode; context cap triggers whenever any managed profile has tag 'game' or 'streaming'."
+      "Runs in oneshot mode; boosts to nice -18 when tag 'network_sensitive' is active (capped to -5 in power-saver) and caps to nice -10 when only 'game' or 'streaming' is active."
+      "Intentionally stays in SCHED_OTHER (never RT) so heavy downloads through the tunnel cannot preempt games or the display compositor."
     ]
     risk: "low"
   }
@@ -41,12 +47,33 @@
     {
       when: {
         active_tags_any: ["game", "streaming"]
+        active_tags_none: ["network_sensitive"]
       }
       cap: {
         scheduler: "OTHER"
         nice: -10
       }
-      reason: "cap VPN nice to -10 while game or streaming workload is active"
+      reason: "cap VPN nice to -10 while offline game or streaming workload is active"
+    }
+    {
+      when: {
+        active_tags_any: ["network_sensitive"]
+      }
+      policy: {
+        scheduler: "OTHER"
+        nice: -18
+      }
+      reason: "boost VPN nice to -18 while a network-sensitive workload is active"
+    }
+    {
+      when: {
+        power_profile: ["power-saver"]
+      }
+      cap: {
+        scheduler: "OTHER"
+        nice: -5
+      }
+      reason: "cap VPN nice to -5 in power-saver even when a network-sensitive workload is active"
     }
   ]
 
