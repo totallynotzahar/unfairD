@@ -78,9 +78,9 @@ func TestDoctor_HealthyEnvironment(t *testing.T) {
 	writeFile(t, filepath.Join(sysRoot, "kernel", "sched_ext", "state"), "enabled\n")
 	writeFile(t, filepath.Join(sysRoot, "kernel", "sched_ext", "root", "ops"), "lavd\n")
 
-	// Live daemon PID 50 with all 4 required capability bits set.
-	all4 := uint64(1)<<capNetAdmin | uint64(1)<<capSysPtrace | uint64(1)<<capSysNice | uint64(1)<<capSysResource
-	writeFile(t, filepath.Join(procRoot, "50", "status"), fmt.Sprintf("Name:\tunfaird\nCapEff:\t%016x\n", all4))
+	// Live daemon PID 50 with all 5 required capability bits set.
+	allCaps := uint64(1)<<capDacReadSearch | uint64(1)<<capNetAdmin | uint64(1)<<capSysPtrace | uint64(1)<<capSysNice | uint64(1)<<capSysResource
+	writeFile(t, filepath.Join(procRoot, "50", "status"), fmt.Sprintf("Name:\tunfaird\nCapEff:\t%016x\n", allCaps))
 
 	// Valid config + synced ananicy rules dir.
 	cfgPath := filepath.Join(cfgDir, "config.hjson")
@@ -185,7 +185,7 @@ func TestDoctor_DetectsConflictsWarningsAndFailures(t *testing.T) {
 	// Bad systemd unit with forbidden PrivateUsers=yes -> fail when daemon not running.
 	writeFile(t, unitPath, `[Service]
 PrivateUsers=yes
-AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
+AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 `)
 
 	cfgPath := filepath.Join(cfgDir, "config.hjson")

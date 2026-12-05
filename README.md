@@ -136,7 +136,7 @@ flowchart LR
 2. **Cold-Start RT Warm-Up (`rt_delay_ms`):** Holds newly launched RT profiles in non-RT `general` (without `SCHED_RESET_ON_FORK`) for 5s so PipeWire/BASS claim native `FIFO 83` / `RR 2` without hitting Linux kernel `EPERM` and falling back to `rtkit` (`RR 20`). Already-running processes older than `rt_delay_ms` skip the delay on daemon restart/reload.
 3. **Automatic `RLIMIT_RTTIME` Guard (`prlimit64` + `CAP_SYS_RESOURCE`):** Raises `RLIMIT_RTTIME` (default `"10s"`, supports `0`/`"infinity"`) strictly before RT promotion so `rtkit`/PipeWire's 200ms limit never kills RT workloads with `SIGKILL` (exit `137`), re-checks on rolling resyncs, and restores the original limit after RT exit.
 4. **Two Independent RT Warnings (`1..99` allowed, `< 50` compositor cap):** Applications are never hard-blocked (allowing micro-quantum cases like PipeWire `FIFO 84`), but emit two independent warnings: `rt_above_recommended` (`> 40`, since Linux IRQ/driver threads start at `FIFO 50` and higher numbers add no speed) and `compositor_ceiling_exceeded` (`priority + step > compositor.max_priority`). Validator enforces `compositor.step > compositor.xwayland_step` and `max_priority < 50`.
-5. **Hardcoded Self-Exclusion & Systemd Hardening:** Runs as unprivileged user `unfaird` with `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, and only 4 capabilities (`CAP_SYS_NICE`, `CAP_SYS_RESOURCE`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`).
+5. **Hardcoded Self-Exclusion & Systemd Hardening:** Runs as unprivileged user `unfaird` with `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, and only 5 capabilities (`CAP_SYS_NICE`, `CAP_SYS_RESOURCE`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH`).
 
 ---
 

@@ -38,10 +38,11 @@ const (
 
 // Linux capability bit numbers (<linux/capability.h>) required by the unfaird daemon.
 const (
-	capNetAdmin    = 12
-	capSysPtrace   = 19
-	capSysNice     = 23
-	capSysResource = 24
+	capDacReadSearch = 2
+	capNetAdmin      = 12
+	capSysPtrace     = 19
+	capSysNice       = 23
+	capSysResource   = 24
 )
 
 type capSpec struct {
@@ -54,6 +55,7 @@ var requiredCaps = []capSpec{
 	{name: "CAP_SYS_RESOURCE", bit: capSysResource},
 	{name: "CAP_NET_ADMIN", bit: capNetAdmin},
 	{name: "CAP_SYS_PTRACE", bit: capSysPtrace},
+	{name: "CAP_DAC_READ_SEARCH", bit: capDacReadSearch},
 }
 
 // Check represents one structured read-only diagnostic check.
@@ -435,12 +437,16 @@ func checkCapabilities(procRoot string, unitPaths []string, procs []config.Proce
 		if err == nil {
 			missing := missingCaps(capEff)
 			if len(missing) == 0 {
+				names := make([]string, len(requiredCaps))
+				for i, c := range requiredCaps {
+					names[i] = c.name
+				}
 				return Check{
 					ID:      "capabilities",
 					Name:    "Capabilities & Sandbox",
 					Status:  StatusOK,
-					Summary: fmt.Sprintf("running daemon PID %d has all 4 required capabilities", daemonPID),
-					Detail:  "CAP_SYS_NICE, CAP_SYS_RESOURCE, CAP_NET_ADMIN, CAP_SYS_PTRACE",
+					Summary: fmt.Sprintf("running daemon PID %d has all %d required capabilities", daemonPID, len(requiredCaps)),
+					Detail:  strings.Join(names, ", "),
 				}
 			}
 			return Check{
@@ -448,7 +454,7 @@ func checkCapabilities(procRoot string, unitPaths []string, procs []config.Proce
 				Name:    "Capabilities & Sandbox",
 				Status:  StatusFail,
 				Summary: fmt.Sprintf("running daemon PID %d missing capabilities: %s", daemonPID, strings.Join(missing, ", ")),
-				Hint:    "Ensure AmbientCapabilities and CapabilityBoundingSet in unfaird.service include all 4 required capabilities.",
+				Hint:    fmt.Sprintf("Ensure AmbientCapabilities and CapabilityBoundingSet in unfaird.service include all %d required capabilities.", len(requiredCaps)),
 			}
 		}
 	}
@@ -486,7 +492,7 @@ func checkCapabilities(procRoot string, unitPaths []string, procs []config.Proce
 			ID:      "capabilities",
 			Name:    "Capabilities & Sandbox",
 			Status:  StatusInfo,
-			Summary: fmt.Sprintf("daemon not running; unit %s declares all 4 required capabilities", path),
+			Summary: fmt.Sprintf("daemon not running; unit %s declares all %d required capabilities", path, len(requiredCaps)),
 		}
 	}
 

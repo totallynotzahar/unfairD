@@ -185,6 +185,7 @@ func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	cfgPath := fs.String("config", defaultConfigPath, "path to config.hjson")
 	sock := fs.String("socket", "", "override daemon Unix control socket path")
+	unit := fs.String("unit", "", "override systemd unit path to inspect when daemon is not running")
 	asJSON := fs.Bool("json", false, "output doctor report as JSON")
 	noColor := fs.Bool("no-color", false, "disable ANSI colors")
 	if err := fs.Parse(args); err != nil {
@@ -194,11 +195,15 @@ func runDoctor(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	rep := doctor.Run(ctx, doctor.Options{
+	opts := doctor.Options{
 		Version:    version,
 		ConfigPath: *cfgPath,
 		SocketPath: *sock,
-	})
+	}
+	if strings.TrimSpace(*unit) != "" {
+		opts.UnitPaths = []string{strings.TrimSpace(*unit)}
+	}
+	rep := doctor.Run(ctx, opts)
 	if *asJSON {
 		if err := printJSON(rep); err != nil {
 			return err

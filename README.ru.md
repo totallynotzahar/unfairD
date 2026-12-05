@@ -136,7 +136,7 @@ flowchart LR
 2. **Прогрев на холодном старте (`rt_delay_ms`):** держит новый RT-процесс 5 секунд в не-RT `general` (без `SCHED_RESET_ON_FORK`), чтобы PipeWire/BASS спокойно взяли нативные `FIFO 83` / `RR 2`, не ловя `EPERM` от ядра и fallback на `rtkit` (`RR 20`). Уже работающие процессы старше `rt_delay_ms` пропускают задержку при рестарте/`reload`.
 3. **Защита от `RLIMIT_RTTIME` (`prlimit64` + `CAP_SYS_RESOURCE`):** поднимает `RLIMIT_RTTIME` (дефолт `"10s"`, поддерживает `0`/`"infinity"`) до входа в RT, чтобы лимит `rtkit`/PipeWire (`200ms`) не убивал процесс по `SIGKILL` (exit `137`), проверяет дельту на `resync` и восстанавливает исходный лимит после выхода из RT.
 4. **Два независимых RT-варна (`1..99` разрешено, потолок композитора `< 50`):** приложениям не ставится жёсткая блокировка (ради микроквантовых задач вроде PipeWire `FF 84`), но выдаются два отдельных `WARN`: `rt_above_recommended` (`> 40` — драйверы/IRQ ядра начинаются с `FIFO 50`, а повышение номера не добавляет «мощи») и `compositor_ceiling_exceeded` (`priority + step > compositor.max_priority`). Валидатор гарантирует `step > xwayland_step` и `max_priority < 50`.
-5. **Самозащита и изоляция `systemd`:** работает от бесправного пользователя `unfaird` (`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`) с 4 точечными capability (`CAP_SYS_NICE`, `CAP_SYS_RESOURCE`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`).
+5. **Самозащита и изоляция `systemd`:** работает от бесправного пользователя `unfaird` (`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`) с 5 точечными capability (`CAP_SYS_NICE`, `CAP_SYS_RESOURCE`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_DAC_READ_SEARCH`).
 
 ---
 

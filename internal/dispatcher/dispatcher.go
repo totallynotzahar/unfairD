@@ -113,9 +113,10 @@ type managedProc struct {
 	warnings          []config.ProcessWarning
 	warnedCodes       map[string]bool
 	gamemodeRechecked bool
-	displayProto      config.DisplayProtocol
-	lastDisplayProbe  time.Time
-	displayRechecked  bool
+	displayProto          config.DisplayProtocol
+	lastDisplayProbe      time.Time
+	displayRechecked      bool
+	displayProbeErrLogged bool
 }
 
 type warmupTick struct {
@@ -596,7 +597,7 @@ func DryRunWithOptions(
 	}
 	for _, item := range matched {
 		c := config.Resolve(cfg, item.profile, env)
-		proto, procNeedXWay := classifyProcessDisplay(proc, stack.Kind, xwayPIDs, item.identity.PID, item.profile.EffectiveWayland())
+		proto, procNeedXWay, _ := classifyProcessDisplay(proc, stack.Kind, xwayPIDs, item.identity.PID, item.profile.EffectiveWayland())
 		if c.NeedsCompositorBoost() {
 			report.NeedCompositorBoost = true
 			if maxBoost := c.MaxBoostedRT(); maxBoost > report.DesiredMaxRT {
@@ -1210,7 +1211,7 @@ func (d *Dispatcher) inspectPID(pid int, includeThreads bool) (InspectResult, er
 		ManualOverride:  d.manualOverrideFor(pid, prof.Name),
 	}
 	c := config.Resolve(d.cfg, prof, env)
-	proto, _ := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, pid, prof.EffectiveWayland())
+	proto, _, _ := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, pid, prof.EffectiveWayland())
 	var metaPtr *config.ProfileMeta
 	if !prof.Meta.IsEmpty() {
 		cp := prof.Meta.Clone()
@@ -1522,37 +1523,37 @@ func classifyProcessDisplay(
 	xwaylandPIDs []int,
 	pid int,
 	mode config.WaylandMode,
-) (config.DisplayProtocol, bool) {
+) (config.DisplayProtocol, bool, error) {
 	switch stack {
 	case compositor.StackX11:
-		return config.DisplayX11, false
+		return config.DisplayX11, false, nil
 	case compositor.StackWayland:
 		switch mode {
 		case config.WaylandYes:
-			return config.DisplayWayland, false
+			return config.DisplayWayland, false, nil
 		case config.WaylandNo:
-			return config.DisplayXWayland, true
+			return config.DisplayXWayland, true, nil
 		default: // WaylandAuto
 			if len(xwaylandPIDs) == 0 {
-				return config.DisplayWayland, false
+				return config.DisplayWayland, false, nil
 			}
 			det, ok := proc.(procfs.XWaylandDetector)
 			if !ok {
 				// Reader without NETLINK_SOCK_DIAG support: fail safe so XWayland isn't starved.
-				return config.DisplayUnknown, true
+				return config.DisplayUnknown, true, nil
 			}
 			isXWay, err := det.IsXWaylandClient(pid, xwaylandPIDs)
 			if err != nil {
 				// Kernel/permission error: fail safe so XWayland isn't starved.
-				return config.DisplayUnknown, true
+				return config.DisplayUnknown, true, err
 			}
 			if isXWay {
-				return config.DisplayXWayland, true
+				return config.DisplayXWayland, true, nil
 			}
-			return config.DisplayWayland, false
+			return config.DisplayWayland, false, nil
 		}
 	default:
-		return config.DisplayUnknown, false
+		return config.DisplayUnknown, false, nil
 	}
 }
 
@@ -1583,7 +1584,7 @@ func (d *Dispatcher) probeDisplayProtocol(mp *managedProc, force bool) (changed 
 	}
 	if d.compositorStack != compositor.StackWayland {
 		prev := mp.displayProto
-		proto, need := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mp.profile.EffectiveWayland())
+		proto, need, _ := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mp.profile.EffectiveWayland())
 		mp.displayProto = proto
 		return proto != prev, need
 	}
@@ -1591,7 +1592,7 @@ func (d *Dispatcher) probeDisplayProtocol(mp *managedProc, force bool) (changed 
 	mode := mp.profile.EffectiveWayland()
 	if mode == config.WaylandYes || mode == config.WaylandNo {
 		prev := mp.displayProto
-		proto, need := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mode)
+		proto, need, _ := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mode)
 		mp.displayProto = proto
 		return proto != prev, need
 	}
@@ -1612,7 +1613,20 @@ func (d *Dispatcher) probeDisplayProtocol(mp *managedProc, force bool) (changed 
 	mp.lastDisplayProbe = now
 
 	prev := mp.displayProto
-	proto, need := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mode)
+	proto, need, err := classifyProcessDisplay(d.proc, d.compositorStack, d.xwaylandPIDs, mp.identity.PID, mode)
+	if err != nil {
+		if !mp.displayProbeErrLogged {
+			mp.displayProbeErrLogged = true
+			d.logger.Warn("dispatcher: XWayland socket detection failed; failing safe to boost XWayland (verify CAP_DAC_READ_SEARCH)",
+				"pid", mp.identity.PID,
+				"comm", mp.identity.Comm,
+				"profile", mp.profile.Name,
+				"error", err,
+			)
+		}
+	} else {
+		mp.displayProbeErrLogged = false
+	}
 	mp.displayProto = proto
 	return proto != prev, need
 }

@@ -28,12 +28,13 @@ KillSignal=SIGTERM
 TimeoutStopSec=10s
 
 # Capabilities required for:
-#   CAP_SYS_NICE     - per-TID sched_setscheduler / setpriority / sched_setaffinity
-#   CAP_SYS_RESOURCE - raising/restoring per-PID RLIMIT_RTTIME via prlimit64 (rtkit/PipeWire guard)
-#   CAP_NET_ADMIN    - Netlink CN_IDX_PROC subscription & SO_RCVBUFFORCE
-#   CAP_SYS_PTRACE   - reading /proc/<pid>/exe and /proc/<pid>/maps across users
-AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
-CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE
+#   CAP_SYS_NICE        - per-TID sched_setscheduler / setpriority / sched_setaffinity
+#   CAP_SYS_RESOURCE    - raising/restoring per-PID RLIMIT_RTTIME via prlimit64 (rtkit/PipeWire guard)
+#   CAP_NET_ADMIN       - Netlink CN_IDX_PROC subscription & SO_RCVBUFFORCE
+#   CAP_SYS_PTRACE      - reading /proc/<pid>/exe and /proc/<pid>/maps across users
+#   CAP_DAC_READ_SEARCH - read-only traversal of /proc/<pid>/fd (mode 0500) for NETLINK_SOCK_DIAG XWayland detection
+AmbientCapabilities=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 
 # Hardening.
 # IMPORTANT: PrivateUsers and PrivateNetwork MUST NOT be enabled — both break
